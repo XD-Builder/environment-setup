@@ -19,8 +19,8 @@ from ..core.config import Config
 
 API_MODELS_PATH = "/models"
 NATIVE_MODELS_PATHS = ("/api/v0/models", "/api/v1/models")
-REMOTE_AUTO_CONCURRENCY = 4
-CONCURRENCY_CAP = 8
+REMOTE_AUTO_CONCURRENCY = 8
+CONCURRENCY_CAP = 16
 
 
 class ServerError(RuntimeError):

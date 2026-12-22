@@ -100,7 +100,7 @@ class ConfigSchema:
     until_baseline: Literal["auto", "off"] = "auto"
     sandbox_image: str = ""  # digest-pinned image; inert unless --docker
     sandbox_network: Literal["bridge", "none", "host"] = "bridge"
-    model_concurrency: str | int = "auto"  # auto: 1 local / 4 remote; or int 1..8
+    model_concurrency: str | int = "auto"  # auto: 1 local / 8 remote; or int 1..16
     run_token_budget: int = 0  # pause run after this many tokens; 0 = off
     eval_model: str = ""  # checker / proposals / mining; empty = main model
     memory_index: Literal["auto", "off", "on"] = "auto"
@@ -169,10 +169,10 @@ def coerce_config_value(key: str, value):
         if isinstance(value, bool):
             return None
         if isinstance(value, int):
-            return max(1, min(8, value))
+            return max(1, min(16, value))
         if isinstance(value, str):
             try:
-                return max(1, min(8, int(value.strip())))
+                return max(1, min(16, int(value.strip())))
             except ValueError:
                 return None
         return None

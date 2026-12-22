@@ -232,6 +232,35 @@ class _TailMarkdown:
                 yield new_line
 
 
+class _UnboundedMarkdown:
+    """Markdown that shows all content without cropping.
+
+    Used for fullscreen Live with transient=False/screen=False so the Live
+    region accumulates content in terminal scrollback instead of cropping to
+    the newest lines and flashing on finish().
+    """
+
+    def __init__(self, text: str):
+        self.text = text
+
+    def _lines(self, console, options) -> list:
+        from ..ui.markdown_view import render_markdown_lines
+        return render_markdown_lines(console, self.text, options)
+
+    def row_count(self, console) -> int:
+        """Rows this renderable will occupy on ``console``."""
+        return len(self._lines(console, console.options))
+
+    def __rich_console__(self, console, options):
+        from rich.segment import Segment
+        lines = self._lines(console, options)
+        new_line = Segment.line()
+        for i, line in enumerate(lines):
+            yield from line
+            if i < len(lines) - 1:
+                yield new_line
+
+
 def _live_preview_height() -> int:
     """Max inline Live rows: grow with content up to the terminal, not a 16-line box."""
     _, lines = terminal_size()
@@ -379,26 +408,30 @@ class _MarkdownLivePrinter:
                 width=width,
                 height=height,
             )
-        # crop (not ellipsis/visible): _TailMarkdown already fits the
-        # terminal. ellipsis kept the *start* of a tall answer and painted a
-        # red "..." while new tokens arrived off-screen. visible overflow
-        # stacks frames in scrollback as markdown reflows.
+        # Always paint inline (transient=False, screen=False): no alt-screen
+        # flash, no screen-clear on every update, and content persists after
+        # finish() so terminal scrollback holds the full history.  _TailMarkdown
+        # still crops for inline Live (tests, injected consoles) to keep the
+        # frame bounded.  For real TTY we use _UnboundedMarkdown so all content
+        # is visible and scrollable.
         # Refresh only on feed — auto_refresh would redraw an unchanged
         # preamble 12×/s while write_file arguments stream (minutes), and
         # those frames leak into scrollback if anything else writes.
-        # Real TTY: alternate screen. Resize reflow stays off the main
-        # scrollback; finish() leaves the alt screen and reprints.
-        # Injected consoles stay inline and transient so tests keep the frame.
+        md_renderable = (
+            _UnboundedMarkdown("")
+            if self._fullscreen and self._console_override is None
+            else _TailMarkdown("")
+        )
         self._live = Live(
-            _TailMarkdown(""),
+            md_renderable,
             console=console,
             refresh_per_second=12,
             vertical_overflow="crop",
             auto_refresh=False,
             redirect_stdout=False,
             redirect_stderr=False,
-            transient=self._fullscreen,
-            screen=self._fullscreen,
+            transient=False,
+            screen=False,
         )
         self._live.start()
         self._arm_winch()
@@ -421,11 +454,15 @@ class _MarkdownLivePrinter:
             rich = _load_rich()
             if not rich:
                 return
-            # Alt screen replaces the whole frame, so a reflow may shrink.
-            # Inline Live must not shrink or cursor-up leaves scrollback rows.
-            min_rows = 0 if self._fullscreen else self._live_rows
-            md = _TailMarkdown("".join(self._parts), min_rows=min_rows)
-            if not self._fullscreen:
+            # Real TTY (fullscreen, no injected console): show all content
+            # without cropping so the terminal scrollback holds the full history.
+            # Inline Live (tests, injected consoles): crop and preserve height
+            # to avoid leftover rows on shrink.
+            if self._fullscreen and self._console_override is None:
+                md: object = _UnboundedMarkdown("".join(self._parts))
+            else:
+                min_rows = self._live_rows
+                md = _TailMarkdown("".join(self._parts), min_rows=min_rows)
                 self._live_rows = max(self._live_rows, self._measure_rows(md))
                 md.min_rows = self._live_rows
             self._live.update(md, refresh=not self._live.auto_refresh)
@@ -460,11 +497,9 @@ class _MarkdownLivePrinter:
         if self._live is not None:
             self._refresh()
             self._stop_live()
-        # Real TTY: alt screen is gone, so reprint folded at the current
-        # width (lists included). Tests that inject a console keep the Live frame.
-        if body and self._console_override is None:
-            from ..ui.markdown_view import print_markdown
-            print_markdown(body, color=self._color)
+        # No reprint for real TTY: with transient=False/screen=False the Live
+        # content stays on screen after stop() — the final _UnboundedMarkdown
+        # frame is already visible.  Reprinting would flash and duplicate.
         started = self._started
         self._emitted = True
         self._parts = []
