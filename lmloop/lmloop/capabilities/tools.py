@@ -639,11 +639,14 @@ def _check_workspace(
 def run_shell(
     command: str,
     confirm_gate=None,
-    timeout_s: int = DEFAULT_SHELL_TIMEOUT_S,
+    timeout_s: "int | None" = None,  # None → use DEFAULT_SHELL_TIMEOUT_S
     confirm_destructive: bool = True,
     confirm_shell_syntax: bool = False,
     workspace_root: "Path | None" = None,
 ) -> str:
+    # Resolve timeout: explicit param overrides config default
+    if timeout_s is None:
+        timeout_s = DEFAULT_SHELL_TIMEOUT_S
     parsed = ShellCommand(command)
     destructive = parsed.is_destructive()
     shell_syntax = parsed.needs_shell()
@@ -1235,16 +1238,23 @@ def build_tools(cfg: Config, confirm_gate=None,
             "Run a shell command and return stdout/stderr/exit code. "
             "Simple commands run without a shell; pipes/redirections use /bin/sh. "
             "Destructive commands, and copy/extract of paths outside the "
-            "workspace, require user confirmation when enabled.",
-            {"command": s}, ["command"],
-            lambda command: run_shell(
+            "workspace, require user confirmation when enabled. "
+            "timeout_s: seconds before the command is killed (default: 120). "
+            "Use short values (5-30) for quick commands, higher (300+) for builds.",
+            {
+                "command": s,
+                "timeout_s": {"type": "integer", "minimum": 1, "maximum": 3600},
+            },
+            ["command"],
+            lambda command, timeout_s=None: run_shell(
                 command,
                 confirm_gate=gate,
-                timeout_s=shell_timeout,
+                timeout_s=timeout_s if timeout_s is not None else shell_timeout,
                 confirm_destructive=confirm_destructive,
                 confirm_shell_syntax=confirm_shell_syntax,
                 workspace_root=root,
             ),
+            int_fields=("timeout_s",),
         ),
         ToolDef(
             TOOL_READ_FILE,
