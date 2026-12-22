@@ -436,11 +436,56 @@ def act(cfg: Config, model: str, messages: list, session_log: "Path | None" = No
     prev_session = memory.set_active_session(opts.session_log)
     act_ok = False
 
+    def _print_turn_summary() -> None:
+        """Compact breadcrumb of what this turn accomplished."""
+        if not opts.stats or opts.stats.get("tool_calls", 0) == 0:
+            return
+        parts = [f"✓ turn {opts.stats.get('turns', '?')}"]
+        if opts.stats.get("rounds"):
+            parts.append(f"{opts.stats['rounds']} rounds")
+        if opts.stats.get("tool_calls"):
+            parts.append(f"{opts.stats['tool_calls']} tools")
+        if opts.stats.get("total_tokens"):
+            parts.append(f"{opts.stats['total_tokens']} tokens")
+        echo_status(f"  {' · '.join(parts)}")
+
     def _finish() -> list:
         nonlocal act_ok
         act_ok = True
         turn.commit_stats(opts.stats)
+        _print_turn_summary()
         return messages
+
+    # Read budget tracking (prevents infinite reading loops)
+    read_count = 0
+    read_warned = False
+
+    def _check_read_budget():
+        """Warn when approaching the agent's read budget."""
+        nonlocal read_count, read_warned
+        read_count += 1
+        budget = cfg_int(cfg, "agent_read_budget") or 5
+        warn_at = cfg_int(cfg, "agent_read_warning_at") or 3
+        if read_count >= warn_at and not read_warned:
+            read_warned = True
+            echo_status(
+                f"  ⚠ read budget: {read_count}/{budget} reads used — "
+                f"act now to avoid hitting the limit"
+            )
+        if read_count >= budget:
+            echo_status(
+                f"  🛑 read budget exhausted ({budget} reads) — "
+                f"stop reading and act with what you know"
+            )
+            # Hard constraint: inject a system message to stop the model from reading more
+            messages.append({
+                "role": "system",
+                "content": (
+                    "You have used your maximum read budget. Do not read more files. "
+                    "Act with the information you already have. If you need to edit, "
+                    "do it — don't read more to be sure."
+                ),
+            })
 
     try:
         traces_mod.start_turn()
@@ -453,6 +498,9 @@ def act(cfg: Config, model: str, messages: list, session_log: "Path | None" = No
             turn.warn_context(
                 messages, opts.stats, context_limit, context_reserve, echo_status,
             )
+
+            # Track reads before each chat call
+            _check_read_budget()
 
             round_ui = RoundDisplay(
                 opts.echo_delta, color=color, use_stream=use_stream,

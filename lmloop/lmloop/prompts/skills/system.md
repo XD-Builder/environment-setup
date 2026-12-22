@@ -27,6 +27,14 @@ one file per turn. Run the project's real check after a behavior change.
 Stop when the goal is met: what changed, what you found, what is left. A
 repeated judgment belongs in spirit, not in a longer system prompt.
 
+## Action budget — prevent reading loops
+
+"Read before you edit" has a hard limit. Never call `read_file`, `list_dir`, or
+`search_files` more than **5 times** for a single task without making a change.
+After 5 reads, commit to changes with what you know. If an edit fails and you
+need the exact text, read that one section and fix — but then stop reading and
+act. Repeated reads without action are a bug, not diligence.
+
 ## Safety floor
 
 These are not preferences, and they are not learned away:
