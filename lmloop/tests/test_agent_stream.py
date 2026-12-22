@@ -177,7 +177,12 @@ class StreamPrinterTests(unittest.TestCase):
 
     @requires_rich
     def test_markdown_live_crops_tail_not_ellipsis(self):
-        """ellipsis keeps the start of a tall answer — new tokens vanish."""
+        """ellipsis keeps the start of a tall answer — new tokens vanish.
+
+        Live now uses transient=False/screen=False so content stays on screen
+        without alt-screen flash, and _UnboundedMarkdown is used for real TTY
+        so all content is scrollable.
+        """
         p = display._MarkdownLivePrinter()
         fake_live = mock.MagicMock()
         fake_live.auto_refresh = False
@@ -198,14 +203,15 @@ class StreamPrinterTests(unittest.TestCase):
             kwargs = Live.call_args.kwargs
             self.assertEqual(kwargs.get("vertical_overflow"), "crop")
             self.assertFalse(kwargs.get("auto_refresh"))
-            self.assertTrue(kwargs.get("transient"))
-            self.assertTrue(kwargs.get("screen"))
+            # No alt-screen flash: always inline
+            self.assertFalse(kwargs.get("transient"))
+            self.assertFalse(kwargs.get("screen"))
             self.assertTrue(make_console.call_args.kwargs.get("force_terminal"))
             self.assertEqual(make_console.call_args.kwargs.get("height"), 40)
             self.assertEqual(make_console.call_args.kwargs.get("width"), 79)
+            # Real TTY uses _UnboundedMarkdown (no cropping, scrollable history)
             updated = fake_live.update.call_args.args[0]
-            self.assertIsInstance(updated, display._TailMarkdown)
-            self.assertGreaterEqual(updated.min_rows, 0)
+            self.assertIsInstance(updated, display._UnboundedMarkdown)
 
     @requires_rich
     def test_tail_markdown_keeps_newest_lines(self):
