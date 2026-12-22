@@ -130,6 +130,8 @@ class ConfigSchema:
     max_tokens: int = 8192  # completion cap; 0 omits the field. Several file edits fit.
     mcp_enabled: bool = True  # offer configured MCP servers to the model
     mcp_tool_mode: Literal["lazy", "eager"] = "lazy"  # eager adds mcp__server__tool rows
+    agent_read_budget: int = 5  # max file reads before agent must act
+    agent_read_warning_at: int = 3  # warn when approaching read budget
 
 
 DEFAULTS: dict[str, object] = asdict(ConfigSchema())

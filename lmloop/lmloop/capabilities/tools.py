@@ -834,6 +834,7 @@ def write_file(path: str, content: str, workspace_root: "Path | None" = None,
     if p.is_dir():
         return f"ERROR: {path} is a directory"
     exists = p.is_file()
+    old_text = p.read_text() if exists else None  # Capture before write
     if exists and inside and confirm_gate and confirm_overwrite:
         if not confirm_gate(f"{GATE_OVERWRITE}{p}"):
             return (
@@ -846,8 +847,18 @@ def write_file(path: str, content: str, workspace_root: "Path | None" = None,
         p.write_text(content)
     except OSError as e:
         return f"ERROR: {e}"
-    if exists:
-        return f"{_OVERWROTE_PREFIX}{p} with {len(content)} chars{_backup_note(backup)}"
+    if exists and old_text is not None:
+        # Show unified diff so the model (and user) can see what changed
+        try:
+            label = str(p.relative_to(root))
+        except ValueError:
+            label = str(p)
+        diff_text = _unified_diff(old_text, content, label)
+        if diff_text:
+            return (
+                f"{_OVERWROTE_PREFIX}{p} with {len(content)} chars"
+                f"{_backup_note(backup)}\n\n{diff_text}"
+            )
     return f"Wrote {len(content)} chars to {p}"
 
 
