@@ -443,6 +443,7 @@ zsh completion for `config set` is generated from these keys.
 | `max_rounds` | `60` | Tool-gather rounds per `act()` call; a tools-off answer follows if gather repeats a tool set or hits this budget |
 | `eval_max_rounds` | `8` | Gather rounds for until/graph **eval** `act()` (maker still uses `max_rounds`) |
 | `max_continue_nudges` | `2` | Auto-resume when the model narrates a next step without tools |
+| `agent_read_budget` | `8` | Consecutive read-only gather rounds before a one-time nudge to act (`0` = off; resets on any edit or shell call; ignored in `/readonly`) |
 | `temperature` | `0.7` | Chat sampling temperature |
 | `timeout_s` | `600` | HTTP timeout for chat completions (seconds) |
 | `stream` | `true` | SSE tokens as they arrive; `false` waits for the full reply |

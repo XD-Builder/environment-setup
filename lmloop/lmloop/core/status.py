@@ -7,7 +7,8 @@ MSG_RESUME = "type /continue to resume"
 LMLOOP_META = "_lmloop"
 META_NUDGE = "nudge"
 META_ANSWER = "answer"
-_CONTROL_META = frozenset({META_NUDGE, META_ANSWER})
+META_READ_BUDGET = "read_budget"
+_CONTROL_META = frozenset({META_NUDGE, META_ANSWER, META_READ_BUDGET})
 
 NUDGE_CONTINUE_TEXT = (
     f"{STATUS_PREFIX} You described a next step but did not call any tools and did not "
@@ -52,6 +53,25 @@ def msg_repeated_tools() -> str:
 
 def msg_gather_budget() -> str:
     return status("gather budget — writing final answer")
+
+
+def msg_read_streak(rounds: int) -> str:
+    return status(f"{rounds} consecutive read-only rounds — nudging to act")
+
+
+def msg_context_compacted(count: int, saved_chars: int) -> str:
+    kb = max(1, saved_chars // 1000)
+    noun = "output" if count == 1 else "outputs"
+    return status(f"compacted {count} older tool {noun} (~{kb}k chars freed)")
+
+
+def msg_until_summary(
+    makers: int, checks: int, passed: int, failed: int, tokens: str = "",
+) -> str:
+    detail = f"{makers} maker, {checks} checks ({passed} pass, {failed} fail)"
+    if tokens:
+        detail += f" · {tokens} tokens"
+    return status(f"until summary: {detail}")
 
 
 def msg_task_start(label: str, read_only: bool) -> str:
@@ -214,6 +234,20 @@ def answer_message() -> dict:
         "role": "user",
         "content": ANSWER_TEXT,
         LMLOOP_META: META_ANSWER,
+    }
+
+
+def read_budget_message(rounds: int) -> dict:
+    """User-role nudge after too many consecutive read-only rounds."""
+    return {
+        "role": "user",
+        "content": (
+            f"{STATUS_PREFIX} You have spent {rounds} consecutive rounds only "
+            "reading or searching without making a change or answering. "
+            "Act with what you know now (edit, run a check, or answer), "
+            "and avoid re-reading files already in context."
+        ),
+        LMLOOP_META: META_READ_BUDGET,
     }
 
 

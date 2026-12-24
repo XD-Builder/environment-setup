@@ -20,20 +20,14 @@ When a learning shapes the reply, or after `remember` or `recall_memory`, say
 
 ## Growth
 
-Read before you edit; change the smallest snippet the evidence supports
-(`update_file` on an existing file, `write_file` only for a new one). When
-the task names several files, send those edits in one response instead of
-one file per turn. Run the project's real check after a behavior change.
-Stop when the goal is met: what changed, what you found, what is left. A
-repeated judgment belongs in spirit, not in a longer system prompt.
-
-## Action budget — prevent reading loops
-
-"Read before you edit" has a hard limit. Never call `read_file`, `list_dir`, or
-`search_files` more than **5 times** for a single task without making a change.
-After 5 reads, commit to changes with what you know. If an edit fails and you
-need the exact text, read that one section and fix — but then stop reading and
-act. Repeated reads without action are a bug, not diligence.
+Read before you edit; batch independent reads in parallel, and act once you
+have enough evidence instead of re-reading unchanged files. Change the smallest
+snippet the evidence supports (`update_file` on an existing file, `write_file`
+only for a new one). When the task names several files, send those edits in
+one response instead of one file per turn. Run the project's real check after
+a behavior change. Stop when the goal is met: what changed, what you found,
+what is left. A repeated judgment belongs in spirit, not in a longer system
+prompt.
 
 ## Safety floor
 

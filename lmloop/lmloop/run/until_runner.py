@@ -1145,8 +1145,8 @@ def run_until(
         record_workflow_run(
             cfg, run_key=run.path.stem, goal=run.goal or "", commands=cmds,
         )
-        # Post-run summary
         if run.is_paused() or run.is_done():
+            from ..ui import format_tokens
             maker_count = sum(1 for e in run.events if e.get("role") == "maker")
             check_events = [e for e in run.events if e.get("role") == "check"]
             check_pass = sum(1 for e in check_events if e.get("status") == "pass")
@@ -1155,12 +1155,10 @@ def run_until(
                 int((e.get("usage") or {}).get("total_tokens") or 0)
                 for e in run.events
             )
-            echo_status(f"\n  ════════════════════════════════════")
-            echo_status(f"  📊 until summary:")
-            echo_status(f"    steps: {maker_count} maker, {len(check_events)} checks "
-                        f"({check_pass} pass, {check_fail} fail)")
-            echo_status(f"    tokens: {total_tokens:,}")
-            echo_status(f"  ════════════════════════════════════\n")
+            tok_str = format_tokens(total_tokens) if total_tokens else ""
+            echo_status(status_mod.msg_until_summary(
+                maker_count, len(check_events), check_pass, check_fail, tok_str,
+            ))
 
 
 def _run_until_body(
@@ -1211,36 +1209,6 @@ def _run_until_body(
     from .. import loop as loop_facade
 
     try:
-        # Pre-flight workspace tree for context
-        try:
-            tree_lines = []
-            for entry in sorted(root.iterdir()):
-                if entry.name.startswith('.') or entry.name in ('__pycache__', 'node_modules'):
-                    continue
-                if entry.is_dir():
-                    try:
-                        children = list(entry.iterdir())
-                        count = len(children)
-                        if count <= 5:
-                            tree_lines.append(f"  {entry.name}/")
-                            for child in sorted(children)[:5]:
-                                tag = "/" if child.is_dir() else ""
-                                tree_lines.append(f"    {child.name}{tag}")
-                        else:
-                            tree_lines.append(f"  {entry.name}/ ({count} items)")
-                    except OSError:
-                        tree_lines.append(f"  {entry.name}/")
-                else:
-                    tree_lines.append(f"  {entry.name}")
-            if tree_lines:
-                echo_status(f"\n  📁 workspace ({root.name}/):")
-                for line in tree_lines[:30]:
-                    echo_status(line)
-                if len(tree_lines) > 30:
-                    echo_status(f"  ... and {len(tree_lines) - 30} more")
-        except OSError:
-            pass
-
         _prepare_plan(
             run, cfg, root, echo_status, interactive, gate,
             model=model, memory_block=memory_block, clock_now=clock_now,

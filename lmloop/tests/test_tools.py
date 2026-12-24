@@ -1200,6 +1200,48 @@ class FileEditToolTests(unittest.TestCase):
         self.assertIn("lines 401-607 of 607]", rest)
         self.assertNotIn("continue with", rest)
 
+    def test_missing_path_suggests_matching_workspace_file(self):
+        nested = self.root / "pkg" / "sub" / "agent.py"
+        nested.parent.mkdir(parents=True)
+        nested.write_text("x = 1\n")
+        r_err = read_file("pkg/agent.py", workspace_root=self.root)
+        self.assertIn("does not exist", r_err)
+        self.assertIn("Did you mean: pkg/sub/agent.py", r_err)
+        u_err = update_file("pkg/agent.py", "x = 1", "x = 2", workspace_root=self.root)
+        self.assertIn("does not exist", u_err)
+        self.assertIn("Did you mean: pkg/sub/agent.py", u_err)
+
+    def test_write_file_warns_on_duplicate_filename_and_handles_binary_overwrite(self):
+        nested = self.root / "pkg" / "sub" / "agent.py"
+        nested.parent.mkdir(parents=True)
+        nested.write_text("real = True\n")
+        out = write_file("pkg/agent.py", "dup = True\n", workspace_root=self.root)
+        self.assertIn("same name already exist in workspace", out)
+        self.assertIn("pkg/sub/agent.py", out)
+        # Generic filenames (__init__.py) stay quiet.
+        (self.root / "pkg" / "sub" / "__init__.py").write_text("")
+        init_out = write_file("pkg/__init__.py", "", workspace_root=self.root)
+        self.assertNotIn("same name already exist", init_out)
+        # Overwriting a binary file does not crash with UnicodeDecodeError.
+        bin_file = self.root / "data.bin"
+        bin_file.write_bytes(b"\x80\x81\xfe\xff")
+        ow_out = write_file(
+            "data.bin", "plain text\n", workspace_root=self.root,
+            confirm_gate=_Gate(True),
+        )
+        self.assertTrue(ow_out.startswith("Overwrote "))
+        self.assertEqual(bin_file.read_text(), "plain text\n")
+
+    def test_update_file_mismatch_points_at_closest_line(self):
+        f = self.root / "mod.py"
+        f.write_text("\n".join([f"line_{i} = {i}" for i in range(1, 30)]) + "\n")
+        err = update_file(
+            "mod.py", "line_15 = 15\nWRONG_LINE", "line_15 = 99\n",
+            workspace_root=self.root,
+        )
+        self.assertIn("old_string not found", err)
+        self.assertIn("Closest match near line 15", err)
+
     def test_update_file_preserves_crlf_and_matches_lf_snippet(self):
         f = self.root / "win.txt"
         f.write_bytes(b"a\r\nb\r\nc\r\n")
