@@ -735,14 +735,71 @@ def parse_image_read_label(text: str) -> "str | None":
     return label or None
 
 
+_GENERIC_FILENAMES = frozenset({
+    "__init__.py", "__main__.py", "readme.md", "index.js", "index.ts",
+    "index.tsx", "index.html", "makefile", "dockerfile", "license",
+    "conftest.py", "mod.rs", "lib.rs", "main.go", "main.py",
+})
+
+
+def _similar_workspace_paths(
+    path: str, root: Path, *, exclude: "Path | None" = None, limit: int = 3,
+) -> "list[str]":
+    """Workspace-relative paths with the same filename, to catch wrong-path typos."""
+    name = PurePath(path).name.lower()
+    if not name:
+        return []
+    exclude_rel = None
+    if exclude is not None:
+        try:
+            exclude_rel = exclude.resolve().relative_to(root.resolve()).as_posix()
+        except ValueError:
+            exclude_rel = None
+    matches: "list[str]" = []
+    for rel in list_project_paths(root, limit=None):
+        if rel.endswith("/") or rel == exclude_rel:
+            continue
+        if PurePath(rel).name.lower() == name:
+            matches.append(rel)
+            if len(matches) >= limit:
+                break
+    return matches
+
+
+def _closest_line_hint(text: str, old_string: str) -> str:
+    """When update_file misses, point at the line(s) matching old_string's anchor."""
+    lines = [ln.strip() for ln in old_string.splitlines() if ln.strip()]
+    if not lines:
+        return ""
+    anchor = next((ln for ln in lines if len(ln) >= 6), lines[0])
+    file_lines = text.splitlines()
+    hits = [i for i, ln in enumerate(file_lines, 1) if ln.strip() == anchor]
+    if not hits:
+        hits = [i for i, ln in enumerate(file_lines, 1) if anchor in ln]
+    if not hits or len(hits) > 5:
+        return ""
+    if len(hits) == 1:
+        start = max(1, hits[0] - 10)
+        return (
+            f" Closest match near line {hits[0]} "
+            f"(try read_file with start_line={start}, max_lines=30)."
+        )
+    joined = ", ".join(str(n) for n in hits)
+    return f" Similar line(s) at: {joined}."
+
+
 def read_file(path: str, start_line: int = 1, max_lines: int = MAX_READ_LINES,
               workspace_root: "Path | None" = None,
               extra_readable: "list[Path] | None" = None):
     """Read a workspace (or @-attached) file. Non-text types extract via extract.py."""
-    p, err = _check_workspace(path, workspace_root, extra_readable=extra_readable)
+    root = workspace_root or _workspace_root()
+    p, err = _check_workspace(path, root, extra_readable=extra_readable)
     if err:
         return err
     if not p.exists():
+        hints = _similar_workspace_paths(path, root)
+        if hints:
+            return f"ERROR: {path} does not exist. Did you mean: {', '.join(hints)}?"
         return f"ERROR: {path} does not exist"
     if p.is_dir():
         return "ERROR: path is a directory; use list_dir"
@@ -819,7 +876,8 @@ def _backup_note(backup: "Path | None") -> str:
 
 def write_file(path: str, content: str, workspace_root: "Path | None" = None,
                extra_readable: "list[Path] | None" = None,
-               confirm_gate=None, confirm_overwrite: bool = True) -> str:
+               confirm_gate=None, confirm_overwrite: bool = True,
+               cfg: Config | None = None) -> str:
     """Create a file. Overwriting an existing workspace file asks first."""
     root = workspace_root or _workspace_root()
     p, err = _check_workspace(path, root, extra_readable=extra_readable)
@@ -834,7 +892,12 @@ def write_file(path: str, content: str, workspace_root: "Path | None" = None,
     if p.is_dir():
         return f"ERROR: {path} is a directory"
     exists = p.is_file()
-    old_text = p.read_text() if exists else None  # Capture before write
+    old_text = None
+    if exists:
+        try:
+            old_text = p.read_text()
+        except (OSError, UnicodeDecodeError):
+            old_text = None
     if exists and inside and confirm_gate and confirm_overwrite:
         if not confirm_gate(f"{GATE_OVERWRITE}{p}"):
             return (
@@ -847,19 +910,26 @@ def write_file(path: str, content: str, workspace_root: "Path | None" = None,
         p.write_text(content)
     except OSError as e:
         return f"ERROR: {e}"
-    if exists and old_text is not None:
-        # Show unified diff so the model (and user) can see what changed
-        try:
-            label = str(p.relative_to(root))
-        except ValueError:
-            label = str(p)
-        diff_text = _unified_diff(old_text, content, label)
-        if diff_text:
-            return (
-                f"{_OVERWROTE_PREFIX}{p} with {len(content)} chars"
-                f"{_backup_note(backup)}\n\n{diff_text}"
+    if exists:
+        summary = f"{_OVERWROTE_PREFIX}{p} with {len(content)} chars{_backup_note(backup)}"
+        if old_text is not None:
+            try:
+                label = str(p.relative_to(root))
+            except ValueError:
+                label = str(p)
+            diff_text = _unified_diff(old_text, content, label, cfg=cfg)
+            if diff_text:
+                return _truncate(f"{summary}\n\n{diff_text}")
+        return summary
+    msg = f"Wrote {len(content)} chars to {p}"
+    if inside and p.name.lower() not in _GENERIC_FILENAMES:
+        dups = _similar_workspace_paths(path, root, exclude=p)
+        if dups:
+            msg += (
+                f"\nNote: file(s) with the same name already exist in workspace: "
+                f"{', '.join(dups)} — verify this is not an unintended duplicate path."
             )
-    return f"Wrote {len(content)} chars to {p}"
+    return msg
 
 
 def _line_of(text: str, index: int) -> int:
@@ -907,6 +977,12 @@ def update_file(path: str, old_string: str, new_string: str,
         if not confirm_gate(f"{GATE_UPDATE_OUTSIDE}{p}"):
             return "DENIED: the user declined to edit outside the workspace."
     if not p.exists():
+        hints = _similar_workspace_paths(path, root)
+        if hints:
+            return (
+                f"ERROR: {path} does not exist. Did you mean: {', '.join(hints)}? "
+                "(use write_file only to create a new file)"
+            )
         return f"ERROR: {path} does not exist; use write_file to create it"
     if p.is_dir():
         return f"ERROR: {path} is a directory"
@@ -927,9 +1003,10 @@ def update_file(path: str, old_string: str, new_string: str,
         new_string = new_string.replace("\n", "\r\n")
     count = text.count(old_string)
     if count == 0:
+        hint = _closest_line_hint(text, old_string)
         return (
             f"ERROR: old_string not found in {p}. read_file it and copy the "
-            "exact text, including indentation."
+            f"exact text, including indentation.{hint}"
         )
     lines = _match_lines(text, old_string)
     if count > 1 and not replace_all:
@@ -1313,6 +1390,7 @@ def build_tools(cfg: Config, confirm_gate=None,
                 path, content, workspace_root=root,
                 extra_readable=extra, confirm_gate=_serialize_prompts(gate),
                 confirm_overwrite=confirm_destructive,
+                cfg=cfg,
             ),
             allow_empty=("content",),
             concurrent=True,

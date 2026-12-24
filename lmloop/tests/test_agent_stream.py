@@ -2356,5 +2356,214 @@ class ActVisionInjectTests(unittest.TestCase):
         self.assertEqual(messages[-1]["content"], "I see the form.")
 
 
+class ReadBudgetAndCompactionTests(unittest.TestCase):
+    def _tool_reply(self, *calls):
+        return {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": f"c_{i}",
+                    "type": "function",
+                    "function": {"name": name, "arguments": json.dumps(args)},
+                }
+                for i, (name, args) in enumerate(calls)
+            ],
+        }
+
+    def test_read_streak_counts_consecutive_read_rounds_and_resets_on_action(self):
+        """Shell/edit rounds must not bump read budget, and must reset the streak."""
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            for name in ("a.txt", "b.txt", "c.txt"):
+                (root / name).write_text(f"hello {name}\n")
+            cfg = {
+                "base_url": "http://127.0.0.1:1234/v1",
+                "stream": False, "confirm_shell": False, "use_graph": False,
+                "agent_read_budget": 2,
+            }
+            replies = [
+                (self._tool_reply(("read_file", {"path": "a.txt"})), {}),
+                # Non-read action resets streak before budget=2 hits.
+                (self._tool_reply(("run_shell", {"command": "echo hi"})), {}),
+                (self._tool_reply(("read_file", {"path": "b.txt"})), {}),
+                (self._tool_reply(("read_file", {"path": "c.txt"})), {}),
+                ({"role": "assistant", "content": "done"}, {}),
+            ]
+            statuses = []
+            messages = [{"role": "user", "content": "fix it"}]
+            with mock.patch.object(agent, "_chat", side_effect=replies):
+                agent.act(
+                    cfg, "m", messages, workspace_root=root,
+                    echo=lambda *a, **k: None, echo_delta=False,
+                    echo_tool=lambda *a, **k: None,
+                    echo_status=statuses.append,
+                )
+            # Nudge fired once (after b.txt + c.txt), not after a.txt + run_shell.
+            streak_msgs = [s for s in statuses if "consecutive read-only" in s]
+            self.assertEqual(len(streak_msgs), 1)
+            # Control nudge is role=user with _lmloop metadata, never role=system.
+            self.assertFalse(any(m.get("role") == "system" for m in messages))
+            from lmloop.core.status import is_control_message
+            ctrl = [m for m in messages if is_control_message(m)]
+            self.assertEqual(len(ctrl), 1)
+            self.assertEqual(ctrl[0]["role"], "user")
+
+    def test_read_streak_ignored_in_readonly_or_zero_budget(self):
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "a.txt").write_text("a\n")
+            (root / "b.txt").write_text("b\n")
+            for extra_cfg, readonly in (({"agent_read_budget": 1}, True), ({"agent_read_budget": 0}, False)):
+                cfg = {
+                    "base_url": "http://127.0.0.1:1234/v1",
+                    "stream": False, "confirm_shell": False, "use_graph": False,
+                    **extra_cfg,
+                }
+                replies = [
+                    (self._tool_reply(("read_file", {"path": "a.txt"})), {}),
+                    (self._tool_reply(("read_file", {"path": "b.txt"})), {}),
+                    ({"role": "assistant", "content": "ok"}, {}),
+                ]
+                statuses = []
+                messages = [{"role": "user", "content": "inspect"}]
+                with mock.patch.object(agent, "_chat", side_effect=replies):
+                    agent.act(
+                        cfg, "m", messages, workspace_root=root,
+                        readonly=readonly,
+                        echo=lambda *a, **k: None, echo_delta=False,
+                        echo_tool=lambda *a, **k: None,
+                        echo_status=statuses.append,
+                    )
+                self.assertFalse(any("consecutive read-only" in s for s in statuses))
+
+    def test_redundant_read_file_short_circuits_and_invalidates_after_edit(self):
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "a.txt").write_text("line one\n")
+            (root / "b.txt").write_text("other\n")
+            cfg = {
+                "base_url": "http://127.0.0.1:1234/v1",
+                "stream": False, "confirm_shell": False, "use_graph": False,
+                "agent_read_budget": 0,
+            }
+            replies = [
+                # Round 1: read a.txt
+                (self._tool_reply(("read_file", {"path": "a.txt"})), {}),
+                # Round 2: re-read a.txt alongside b.txt (different tool-set fp, same read_file)
+                (self._tool_reply(
+                    ("read_file", {"path": "a.txt"}),
+                    ("read_file", {"path": "b.txt"}),
+                ), {}),
+                # Round 3: edit a.txt (clears read cache)
+                (self._tool_reply(("update_file", {
+                    "path": "a.txt", "old_string": "line one", "new_string": "line two",
+                })), {}),
+                # Round 4: re-read a.txt again (must hit disk and see "line two")
+                (self._tool_reply(("read_file", {"path": "a.txt"})), {}),
+                ({"role": "assistant", "content": "updated"}, {}),
+            ]
+            messages = [{"role": "user", "content": "check"}]
+            with mock.patch.object(agent, "_chat", side_effect=replies):
+                agent.act(
+                    cfg, "m", messages, workspace_root=root,
+                    echo=lambda *a, **k: None, echo_delta=False,
+                    echo_tool=lambda *a, **k: None,
+                    echo_status=lambda *a, **k: None,
+                )
+            tool_msgs = [m["content"] for m in messages if m.get("role") == "tool"]
+            self.assertIn("line one", tool_msgs[0])
+            self.assertIn("Already read earlier in this turn", tool_msgs[1])
+            self.assertIn("other", tool_msgs[2])
+            self.assertIn("line two", tool_msgs[4])
+
+    def test_compact_stale_tool_outputs_preserves_recent_and_read_headers(self):
+        from lmloop.memory.context import active_context_files
+
+        big_read = "[/tmp/ws/app.py: lines 1-100 of 100]\n" + ("x = 1\n" * 400)
+        messages = [
+            {"role": "user", "content": "work"},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "c0", "function": {"name": "read_file", "arguments": '{"path":"app.py"}'}},
+            ]},
+            {"role": "tool", "tool_call_id": "c0", "content": big_read},
+        ]
+        # Add 6 newer tool calls so c0 falls outside the recent window.
+        for i in range(1, 7):
+            messages.append({
+                "role": "tool", "tool_call_id": f"c{i}", "content": f"recent {i} " + ("y" * 2000),
+            })
+        count, saved = agent.compact_stale_tool_outputs(messages)
+        self.assertEqual(count, 1)
+        self.assertGreater(saved, 1500)
+        self.assertIn("[older tool output compacted:", messages[2]["content"])
+        self.assertTrue(messages[2]["content"].startswith("[/tmp/ws/app.py: lines 1-100 of 100]"))
+        # Recent 6 tool messages remain untouched.
+        for i in range(3, 9):
+            self.assertNotIn("[older tool output compacted:", messages[i]["content"])
+        # /context still sees app.py as loaded with its line span.
+        files = active_context_files(messages)
+        self.assertEqual(len(files), 1)
+        self.assertTrue(files[0].loaded)
+        self.assertEqual(files[0].spans, ((1, 100, 100),))
+
+    def test_rollback_pops_read_budget_control_message(self):
+        from lmloop.core.status import read_budget_message
+
+        msgs = [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "ok"},
+            read_budget_message(8),
+        ]
+        agent._rollback_incomplete_messages(msgs, start=1)
+        self.assertEqual(len(msgs), 2)
+        self.assertEqual(msgs[-1]["content"], "ok")
+
+    def test_rerun_check_after_edit_is_not_treated_as_repeated_loop(self):
+        """TDD flow: run check -> edit file -> re-run same check must succeed."""
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "val.txt").write_text("bad\n")
+            cfg = {
+                "base_url": "http://127.0.0.1:1234/v1",
+                "stream": False, "confirm_shell": False, "use_graph": False,
+            }
+            replies = [
+                (self._tool_reply(("run_shell", {"command": "cat val.txt"})), {}),
+                (self._tool_reply(("update_file", {
+                    "path": "val.txt", "old_string": "bad", "new_string": "good",
+                })), {}),
+                (self._tool_reply(("run_shell", {"command": "cat val.txt"})), {}),
+                ({"role": "assistant", "content": "verified good"}, {}),
+            ]
+            statuses = []
+            messages = [{"role": "user", "content": "fix val.txt"}]
+            with mock.patch.object(agent, "_chat", side_effect=replies):
+                agent.act(
+                    cfg, "m", messages, workspace_root=root,
+                    echo=lambda *a, **k: None, echo_delta=False,
+                    echo_tool=lambda *a, **k: None,
+                    echo_status=statuses.append,
+                )
+            self.assertFalse(any("repeated tools" in s for s in statuses))
+            tool_msgs = [m["content"] for m in messages if m.get("role") == "tool"]
+            self.assertEqual(len(tool_msgs), 3)
+            self.assertIn("bad", tool_msgs[0])
+            self.assertIn("good", tool_msgs[2])
+            self.assertEqual(messages[-1]["content"], "verified good")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -32,6 +32,17 @@ from .model.display import RoundDisplay
 from .ui import estimate_context_tokens
 
 CONTEXT_PRESSURE_RATIO = 0.80
+CONTEXT_COMPACT_RATIO = 0.65
+COMPACT_KEEP_RECENT_TOOLS = 6
+COMPACT_MIN_TOOL_CHARS = 1500
+_COMPACTED_TAG = "[older tool output compacted:"
+_FILE_MUTATION_TOOLS = frozenset({
+    "write_file", "update_file", "move_file", "delete_file",
+})
+
+
+def _tool_succeeded(result: str) -> bool:
+    return not str(result).startswith(("error", "ERROR", "refused", "DENIED"))
 SUBAGENT_MAX_ROUNDS = 16
 _USAGE_TOTALS = ("prompt_tokens", "completion_tokens", "total_tokens")
 
@@ -132,6 +143,45 @@ def _rollback_incomplete_messages(messages: list, start: int) -> None:
         break
 
 
+def compact_stale_tool_outputs(
+    messages: list,
+    *,
+    keep_recent: int = COMPACT_KEEP_RECENT_TOOLS,
+    min_chars: int = COMPACT_MIN_TOOL_CHARS,
+) -> "tuple[int, int]":
+    """Shrink bulky tool results older than the latest ``keep_recent`` tool rows.
+
+    Preserves the first non-empty line (so ``read_file`` headers stay intact
+    for ``/context`` and the model remembers what it already saw). Returns
+    ``(compacted_count, saved_chars)``.
+    """
+    tool_indices = [
+        i for i, m in enumerate(messages)
+        if isinstance(m, dict) and m.get("role") == "tool"
+    ]
+    cutoff = max(0, len(tool_indices) - max(0, keep_recent))
+    compacted = 0
+    saved = 0
+    for idx in tool_indices[:cutoff]:
+        content = messages[idx].get("content")
+        if not isinstance(content, str) or len(content) <= min_chars:
+            continue
+        if _COMPACTED_TAG in content:
+            continue
+        first_line = next(
+            (ln.strip()[:200] for ln in content.splitlines() if ln.strip()),
+            "",
+        )
+        stub = f"{_COMPACTED_TAG} {len(content)} chars — re-read if needed]"
+        replacement = f"{first_line}\n{stub}" if first_line else stub
+        if len(replacement) >= len(content):
+            continue
+        saved += len(content) - len(replacement)
+        messages[idx]["content"] = replacement
+        compacted += 1
+    return compacted, saved
+
+
 # ---------------------------------------------------------------- act loop
 
 @dataclass
@@ -141,8 +191,12 @@ class GatherTurn:
     max_gather: int
     max_nudges: int
     checkpoint: int
+    read_budget: int = 0
+    readonly: bool = False
     gathering: bool = True
     seen_fps: set = field(default_factory=set)
+    read_cache: dict = field(default_factory=dict)
+    read_streak: int = 0
     turn_rounds: int = 0
     turn_tools: int = 0
     nudge_count: int = 0
@@ -154,18 +208,39 @@ class GatherTurn:
             echo_status(status_mod.msg_gather_budget())
         return not self.gathering
 
-    def warn_context(self, messages: list, stats: "dict | None",
-                     context_limit: int, context_reserve: int,
-                     echo_status) -> None:
-        if not context_limit or self.context_warned:
-            return
+    def _context_usage(self, messages: list, stats: "dict | None",
+                       context_limit: int, context_reserve: int) -> float:
         used = 0
         if stats is not None:
             used = int(stats.get("last_prompt_tokens") or 0)
         if not used:
             used = estimate_context_tokens(messages)
         effective = max(context_limit - max(context_reserve, 0), 1)
-        ratio = min(used / effective, 1.0)
+        return min(used / effective, 1.0)
+
+    def maybe_compact_context(self, messages: list, stats: "dict | None",
+                              context_limit: int, context_reserve: int,
+                              echo_status) -> bool:
+        if not context_limit:
+            return False
+        if self._context_usage(messages, stats, context_limit, context_reserve) < CONTEXT_COMPACT_RATIO:
+            return False
+        count, saved = compact_stale_tool_outputs(messages)
+        if not count:
+            return False
+        # Re-reads of compacted files must hit disk again.
+        self.read_cache.clear()
+        if stats is not None:
+            stats["last_prompt_tokens"] = 0
+        echo_status(status_mod.msg_context_compacted(count, saved))
+        return True
+
+    def warn_context(self, messages: list, stats: "dict | None",
+                     context_limit: int, context_reserve: int,
+                     echo_status) -> None:
+        if not context_limit or self.context_warned:
+            return
+        ratio = self._context_usage(messages, stats, context_limit, context_reserve)
         if ratio >= CONTEXT_PRESSURE_RATIO:
             echo_status(status_mod.msg_context_pressure(int(ratio * 100)))
             self.context_warned = True
@@ -176,6 +251,32 @@ class GatherTurn:
             return True
         self.seen_fps.add(fp)
         return False
+
+    def after_tool_round(self, outcomes: list, defs: "dict | None",
+                         echo_status, messages: list) -> None:
+        """Track consecutive read-only rounds; reset on any mutating/shell step.
+
+        A successful file edit changes workspace state, so prior tool-set
+        fingerprints (e.g. re-running tests or re-reading the edited file)
+        are no longer redundant loops.
+        """
+        names = [name for name, _ok in outcomes]
+        all_reads = bool(names) and all(
+            tools.tool_wave(name, defs) == tools.WAVE_SHARED for name in names
+        )
+        if not all_reads:
+            self.read_streak = 0
+            self.read_cache.clear()
+            if any(name in _FILE_MUTATION_TOOLS and ok for name, ok in outcomes):
+                self.seen_fps.clear()
+            return
+        if self.readonly or self.read_budget <= 0:
+            return
+        self.read_streak += 1
+        if self.read_streak >= self.read_budget:
+            echo_status(status_mod.msg_read_streak(self.read_streak))
+            messages.append(status_mod.read_budget_message(self.read_streak))
+            self.read_streak = 0
 
     def after_empty_gather(self, content: str, halted: bool, round_idx: int,
                            echo_status, messages: list) -> str:
@@ -228,6 +329,9 @@ def _dispatch_tools(
 
     round_media = []
     prepared = []
+    to_run = []
+    run_slots = []
+    cached_results: dict[int, str] = {}
     for call_idx, call in enumerate(tool_calls):
         turn.turn_tools += 1
         fn = call.get("function", {})
@@ -236,15 +340,39 @@ def _dispatch_tools(
             name, args, workspace_root=workspace_root, cfg=cfg,
         )
         echo_tool(name, arg_preview, stats)
-        prepared.append((call, call_idx, name, args, arg_preview))
-    raw_results = tools.run_tool_calls(
-        impls, [(name, args) for _call, _idx, name, args, _prev in prepared],
-        cfg=cfg,
-    )
-    for (call, call_idx, name, _args, arg_preview), raw_result in zip(
-        prepared, raw_results,
-    ):
+        fp = _tool_call_fingerprint(call)
+        prepared.append((call, call_idx, name, args, arg_preview, fp))
+        if name == tools.TOOL_READ_FILE and fp in turn.read_cache:
+            cached_results[call_idx] = (
+                f"[Already read earlier in this turn (unchanged since): "
+                f"{turn.read_cache[fp]} — reuse what is already in context "
+                "or read a different line range]"
+            )
+        else:
+            run_slots.append(call_idx)
+            to_run.append((name, args))
+    executed = tools.run_tool_calls(impls, to_run, cfg=cfg) if to_run else []
+    raw_by_idx: dict[int, object] = dict(cached_results)
+    for slot, raw in zip(run_slots, executed):
+        raw_by_idx[slot] = raw
+    outcomes: list[tuple[str, bool]] = []
+    for call, call_idx, name, _args, arg_preview, fp in prepared:
+        raw_result = raw_by_idx[call_idx]
         result, attachments = tools.unwrap_tool_result(raw_result)
+        ok = _tool_succeeded(result)
+        outcomes.append((name, ok))
+        if (
+            name == tools.TOOL_READ_FILE
+            and call_idx not in cached_results
+            and not attachments
+            and ok
+        ):
+            first_line = next(
+                (ln.strip()[:200] for ln in str(result).splitlines() if ln.strip()),
+                arg_preview.splitlines()[0] if arg_preview else "",
+            )
+            if first_line:
+                turn.read_cache[fp] = first_line
         traces_mod.note_tool(name, result, round_idx=round_idx)
         notice = tools.user_notice(name, result)
         if notice:
@@ -252,7 +380,7 @@ def _dispatch_tools(
         from .spirit import note_tool
         note_tool(
             cfg, name=name, args=_args, result=result, session_log=session_log,
-            ok=not str(result).startswith(("error", "ERROR", "refused", "DENIED")),
+            ok=ok,
         )
         if session_log:
             memory.log_event(
@@ -273,6 +401,8 @@ def _dispatch_tools(
                 round_media,
             ),
         })
+    defs = getattr(impls, "defs", None)
+    turn.after_tool_round(outcomes, defs, echo_status, messages)
 
 
 @dataclass
@@ -432,60 +562,17 @@ def act(cfg: Config, model: str, messages: list, session_log: "Path | None" = No
         max_gather=max(1, int(gather_budget)),
         max_nudges=max(0, cfg_int(cfg, "max_continue_nudges")),
         checkpoint=len(messages),
+        read_budget=max(0, cfg_int(cfg, "agent_read_budget")),
+        readonly=opts.readonly,
     )
     prev_session = memory.set_active_session(opts.session_log)
     act_ok = False
-
-    def _print_turn_summary() -> None:
-        """Compact breadcrumb of what this turn accomplished."""
-        if not opts.stats or opts.stats.get("tool_calls", 0) == 0:
-            return
-        parts = [f"✓ turn {opts.stats.get('turns', '?')}"]
-        if opts.stats.get("rounds"):
-            parts.append(f"{opts.stats['rounds']} rounds")
-        if opts.stats.get("tool_calls"):
-            parts.append(f"{opts.stats['tool_calls']} tools")
-        if opts.stats.get("total_tokens"):
-            parts.append(f"{opts.stats['total_tokens']} tokens")
-        echo_status(f"  {' · '.join(parts)}")
 
     def _finish() -> list:
         nonlocal act_ok
         act_ok = True
         turn.commit_stats(opts.stats)
-        _print_turn_summary()
         return messages
-
-    # Read budget tracking (prevents infinite reading loops)
-    read_count = 0
-    read_warned = False
-
-    def _check_read_budget():
-        """Warn when approaching the agent's read budget."""
-        nonlocal read_count, read_warned
-        read_count += 1
-        budget = cfg_int(cfg, "agent_read_budget") or 5
-        warn_at = cfg_int(cfg, "agent_read_warning_at") or 3
-        if read_count >= warn_at and not read_warned:
-            read_warned = True
-            echo_status(
-                f"  ⚠ read budget: {read_count}/{budget} reads used — "
-                f"act now to avoid hitting the limit"
-            )
-        if read_count >= budget:
-            echo_status(
-                f"  🛑 read budget exhausted ({budget} reads) — "
-                f"stop reading and act with what you know"
-            )
-            # Hard constraint: inject a system message to stop the model from reading more
-            messages.append({
-                "role": "system",
-                "content": (
-                    "You have used your maximum read budget. Do not read more files. "
-                    "Act with the information you already have. If you need to edit, "
-                    "do it — don't read more to be sure."
-                ),
-            })
 
     try:
         traces_mod.start_turn()
@@ -495,12 +582,12 @@ def act(cfg: Config, model: str, messages: list, session_log: "Path | None" = No
                 messages and status_mod.is_answer_message(messages[-1])
             ):
                 messages.append(status_mod.answer_message())
+            turn.maybe_compact_context(
+                messages, opts.stats, context_limit, context_reserve, echo_status,
+            )
             turn.warn_context(
                 messages, opts.stats, context_limit, context_reserve, echo_status,
             )
-
-            # Track reads before each chat call
-            _check_read_budget()
 
             round_ui = RoundDisplay(
                 opts.echo_delta, color=color, use_stream=use_stream,
