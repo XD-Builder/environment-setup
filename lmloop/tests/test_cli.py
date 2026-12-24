@@ -1078,6 +1078,7 @@ class MemoryMineAndUntilTests(unittest.TestCase):
         fake = Mock()
         fake.path = Path("/tmp/until.jsonl")
         fake.is_paused.return_value = False
+        fake.outcome.return_value = "pass"
         with patch("lmloop.entry.cli.server.ensure_server", return_value="m"), \
              patch("lmloop.entry.cli.loop_mod.UntilRun.create", return_value=fake) as create, \
              patch("lmloop.entry.cli.loop_mod.run_until") as run, \
@@ -1095,6 +1096,7 @@ class MemoryMineAndUntilTests(unittest.TestCase):
         fake = Mock()
         fake.path = Path("/tmp/until.jsonl")
         fake.is_paused.return_value = True
+        fake.outcome.return_value = "paused"
         with patch("lmloop.entry.cli.server.ensure_server", return_value="m"), \
              patch("lmloop.entry.cli.loop_mod.latest_open_until_run", return_value=fake), \
              patch("lmloop.entry.cli.loop_mod.run_until") as run, \
@@ -1102,7 +1104,7 @@ class MemoryMineAndUntilTests(unittest.TestCase):
              patch("sys.stdin.isatty", return_value=False), \
              redirect_stdout(io.StringIO()):
             code = main(["until"])
-        self.assertEqual(code, 0)
+        self.assertEqual(code, 3)
         run.assert_called_once()
 
     def test_until_cli_tty_enters_repl(self):
@@ -1260,6 +1262,7 @@ class MemoryMineAndUntilTests(unittest.TestCase):
         fake.path = Path("/tmp/graphs/company/run.jsonl")
         fake.name = "company"
         fake.is_paused.return_value = True
+        fake.outcome.return_value = "paused"
         defn = Mock()
         with patch("lmloop.entry.cli.server.ensure_server", return_value="m"), \
              patch("lmloop.entry.cli.graph_mod.latest_open_graph_run", return_value=fake), \
@@ -1269,7 +1272,7 @@ class MemoryMineAndUntilTests(unittest.TestCase):
              patch("sys.stdin.isatty", return_value=False), \
              redirect_stdout(io.StringIO()):
             code = main(["graph"])
-        self.assertEqual(code, 0)
+        self.assertEqual(code, 3)
         run.assert_called_once()
 
     def test_graph_cli_runs_named(self):
@@ -1277,6 +1280,7 @@ class MemoryMineAndUntilTests(unittest.TestCase):
         fake.path = Path("/tmp/graphs/company/run.jsonl")
         fake.name = "company"
         fake.is_paused.return_value = False
+        fake.outcome.return_value = "pass"
         defn = Mock()
         with patch("lmloop.entry.cli.server.ensure_server", return_value="m"), \
              patch("lmloop.entry.cli.graph_mod.load_graph", return_value=defn), \
@@ -1721,6 +1725,81 @@ class SharedSurfaceTests(unittest.TestCase):
                 _cmd_memory(state, "reconcile", lambda _: False)
             self.assertIn(MSG_RECONCILE_INCOMPLETE, err.getvalue())
             self.assertEqual(len(state.messages), 1)
+
+    def test_cli_until_headless_exit_codes_and_worktree_delivery(self):
+        import os
+        import subprocess
+        from lmloop.entry.cli import _cli_run_until, cmd_until_cli
+        from lmloop.loop import UntilRun
+
+        with tempfile.TemporaryDirectory() as d:
+            state = Path(d) / "state"
+            state.mkdir()
+            with patch("lmloop.loop.project_dir", return_value=state), \
+                 patch("lmloop.memory.project_dir", return_value=state), \
+                 patch("lmloop.entry.cli.server.get_context_limit", return_value=0), \
+                 patch("sys.stdin.isatty", return_value=False), \
+                 redirect_stdout(io.StringIO()):
+                # Paused run returns exit code 3.
+                paused = UntilRun.create("g1")
+                paused.append("pause", "paused")
+                with patch("lmloop.entry.cli.loop_mod.run_until", return_value=paused):
+                    self.assertEqual(
+                        _cli_run_until({"until_mine": False}, Console(color=False), paused, model="m"),
+                        3,
+                    )
+                # Blocked (gate no) run returns exit code 2.
+                blocked = UntilRun.create("g2")
+                blocked.append("gate", "no")
+                with patch("lmloop.entry.cli.loop_mod.run_until", return_value=blocked):
+                    self.assertEqual(
+                        _cli_run_until({"until_mine": False}, Console(color=False), blocked, model="m"),
+                        2,
+                    )
+
+            # End-to-end --worktree --deliver branch commits cleanly in worktree.
+            repo = Path(d) / "repo"
+            repo.mkdir()
+            for cmd in (
+                ["git", "-C", str(repo), "init", "-b", "main"],
+                ["git", "-C", str(repo), "config", "user.email", "t@example.com"],
+                ["git", "-C", str(repo), "config", "user.name", "t"],
+            ):
+                subprocess.run(cmd, check=True, capture_output=True)
+            (repo / "a.txt").write_text("v1\n")
+            subprocess.run(["git", "-C", str(repo), "add", "a.txt"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
+
+            def fake_run_until(cfg, model, *, run, workspace_root=None, **kw):
+                self.assertIsNotNone(workspace_root)
+                self.assertNotEqual(workspace_root.resolve(), repo.resolve())
+                (workspace_root / "delivered.txt").write_text("ok\n")
+                run.append("maker", "next", handoff="wrote delivered.txt")
+                run.append("done", "pass")
+                return run
+
+            prev_cwd = os.getcwd()
+            os.chdir(repo)
+            try:
+                out = io.StringIO()
+                with patch("lmloop.loop.project_dir", return_value=state), \
+                     patch("lmloop.memory.project_dir", return_value=state), \
+                     patch("lmloop.entry.cli._require_model", return_value="m"), \
+                     patch("lmloop.entry.cli.server.get_context_limit", return_value=0), \
+                     patch("lmloop.entry.cli.loop_mod.run_until", side_effect=fake_run_until), \
+                     patch("sys.stdin.isatty", return_value=False), \
+                     redirect_stdout(out):
+                    code = cmd_until_cli(
+                        {"until_mine": False, "until_control": "off"},
+                        ["--deliver", "branch", "add delivered.txt"],
+                        Console(color=False),
+                    )
+            finally:
+                os.chdir(prev_cwd)
+            self.assertEqual(code, 0)
+            self.assertIn("until delivered (branch)", out.getvalue())
+            # Main checkout remained completely clean.
+            self.assertFalse((repo / "delivered.txt").exists())
 
 
 if __name__ == "__main__":

@@ -6,6 +6,7 @@ tools, loop, or graph.
 """
 
 import json
+import time
 import urllib.error
 import urllib.request
 
@@ -15,6 +16,17 @@ from ..core.config import Config, cfg_bool, cfg_float, cfg_int, chat_request_hea
 from .stream import StreamError, _read_sse
 
 API_CHAT_PATH = "/chat/completions"
+RETRYABLE_HTTP_CODES = frozenset({408, 429, 500, 502, 503, 504})
+RETRY_BASE_DELAY_S = 1.0
+
+
+def _retry_sleep(attempt: int) -> None:
+    """Exponential backoff between transient chat retries. Patched in tests."""
+    time.sleep(RETRY_BASE_DELAY_S * (2 ** attempt))
+
+
+def _chat_retry_limit(cfg: Config) -> int:
+    return max(0, cfg_int(cfg, "chat_retries"))
 
 
 def completion_token_cap(cfg: Config, messages: list) -> int:
@@ -79,75 +91,121 @@ def _raise_http_error(e: urllib.error.HTTPError, cfg: Config, body: "str | None"
 
 
 def _chat_once(cfg: Config, model: str, messages: list, tool_specs: "list | None") -> "tuple[dict, dict]":
-    """Non-streaming chat completion."""
+    """Non-streaming chat completion with retries on transient transport errors."""
     req = _chat_request(cfg, model, messages, tool_specs, stream=False)
     slots = server.model_slots(cfg)
+    retries = _chat_retry_limit(cfg)
 
     def _wait(limit: int) -> None:
         print(f"[waiting for model slot · {limit}/{limit} busy]")
 
-    try:
-        with slots.acquire(on_wait=_wait):
-            with urllib.request.urlopen(req, timeout=cfg_int(cfg, "timeout_s")) as resp:
-                data = json.loads(resp.read().decode())
-    except urllib.error.HTTPError as e:
-        _raise_http_error(e, cfg)
-    except OSError as e:
-        raise server.ServerError(f"Cannot reach LM Studio at {cfg['base_url']}: {e}")
+    data = None
+    for attempt in range(retries + 1):
+        try:
+            with slots.acquire(on_wait=_wait):
+                with urllib.request.urlopen(req, timeout=cfg_int(cfg, "timeout_s")) as resp:
+                    data = json.loads(resp.read().decode())
+            break
+        except urllib.error.HTTPError as e:
+            if e.code in RETRYABLE_HTTP_CODES and attempt < retries:
+                _retry_sleep(attempt)
+                continue
+            _raise_http_error(e, cfg)
+        except OSError as e:
+            if attempt < retries:
+                _retry_sleep(attempt)
+                continue
+            raise server.ServerError(f"Cannot reach LM Studio at {cfg['base_url']}: {e}")
     try:
         usage = data.get("usage") or {}
         return data["choices"][0]["message"], usage
-    except (KeyError, IndexError):
+    except (AttributeError, KeyError, IndexError):
         raise server.ServerError(f"Unexpected response shape: {json.dumps(data)[:500]}")
 
 
 def _chat_stream(cfg: Config, model: str, messages: list, tool_specs: "list | None",
                  on_delta=None, on_activity=None, on_reasoning=None,
                  on_tools=None) -> "tuple[dict, dict]":
-    """Streaming chat completion (SSE). Assembles message; optionally echoes content deltas."""
+    """Streaming chat completion (SSE). Retries transient drops before first token."""
     req = _chat_request(cfg, model, messages, tool_specs, stream=True)
     slots = server.model_slots(cfg)
+    retries = _chat_retry_limit(cfg)
 
     def _wait(limit: int) -> None:
         print(f"[waiting for model slot · {limit}/{limit} busy]")
 
     def _open_and_read(request):
-        with slots.acquire(on_wait=_wait):
-            with urllib.request.urlopen(request, timeout=cfg_int(cfg, "timeout_s")) as resp:
-                return _read_sse(
-                    resp, on_delta=on_delta, on_activity=on_activity,
-                    on_reasoning=on_reasoning, on_tools=on_tools,
-                )
+        emitted = False
 
-    try:
-        return _open_and_read(req)
-    except StreamError as e:
-        raise server.ServerError(str(e)) from e
-    except urllib.error.HTTPError as e:
+        def _delta(piece):
+            nonlocal emitted
+            if piece:
+                emitted = True
+            if on_delta is not None:
+                on_delta(piece)
+
+        def _reasoning(piece):
+            nonlocal emitted
+            if piece:
+                emitted = True
+            if on_reasoning is not None:
+                on_reasoning(piece)
+
         try:
-            body = e.read().decode("utf-8", errors="replace")[:800]
-        except OSError:
-            body = ""
-        payload = json.loads(req.data.decode())
-        # Older / stricter servers may reject stream_options — retry without it.
-        if e.code == 400 and "stream_options" in payload:
-            payload.pop("stream_options", None)
-            retry = urllib.request.Request(
-                req.full_url,
-                data=json.dumps(payload).encode(),
-                headers=chat_request_headers(cfg, stream=True),
-            )
+            with slots.acquire(on_wait=_wait):
+                with urllib.request.urlopen(request, timeout=cfg_int(cfg, "timeout_s")) as resp:
+                    return _read_sse(
+                        resp,
+                        on_delta=_delta if on_delta is not None else None,
+                        on_activity=on_activity,
+                        on_reasoning=_reasoning if on_reasoning is not None else None,
+                        on_tools=on_tools,
+                    )
+        except Exception as exc:
+            exc._lmloop_emitted = emitted  # type: ignore[attr-defined]
+            raise
+
+    active_req = req
+    for attempt in range(retries + 1):
+        try:
+            return _open_and_read(active_req)
+        except StreamError as e:
+            if not getattr(e, "_lmloop_emitted", False) and attempt < retries:
+                _retry_sleep(attempt)
+                continue
+            raise server.ServerError(str(e)) from e
+        except urllib.error.HTTPError as e:
             try:
-                return _open_and_read(retry)
-            except StreamError as e2:
-                raise server.ServerError(str(e2)) from e2
-            except urllib.error.HTTPError as e2:
-                _raise_http_error(e2, cfg)
-            except OSError as e2:
-                raise server.ServerError(f"Cannot reach LM Studio at {cfg['base_url']}: {e2}")
-        _raise_http_error(e, cfg, body=body)
-    except OSError as e:
-        raise server.ServerError(f"Cannot reach LM Studio at {cfg['base_url']}: {e}")
+                body = e.read().decode("utf-8", errors="replace")[:800]
+            except OSError:
+                body = ""
+            payload = json.loads(active_req.data.decode())
+            # Older / stricter servers may reject stream_options — retry without it.
+            if e.code == 400 and "stream_options" in payload:
+                payload.pop("stream_options", None)
+                active_req = urllib.request.Request(
+                    active_req.full_url,
+                    data=json.dumps(payload).encode(),
+                    headers=chat_request_headers(cfg, stream=True),
+                )
+                try:
+                    return _open_and_read(active_req)
+                except StreamError as e2:
+                    raise server.ServerError(str(e2)) from e2
+                except urllib.error.HTTPError as e2:
+                    _raise_http_error(e2, cfg)
+                except OSError as e2:
+                    raise server.ServerError(f"Cannot reach LM Studio at {cfg['base_url']}: {e2}")
+            if e.code in RETRYABLE_HTTP_CODES and attempt < retries:
+                _retry_sleep(attempt)
+                continue
+            _raise_http_error(e, cfg, body=body)
+        except OSError as e:
+            if not getattr(e, "_lmloop_emitted", False) and attempt < retries:
+                _retry_sleep(attempt)
+                continue
+            raise server.ServerError(f"Cannot reach LM Studio at {cfg['base_url']}: {e}")
+    raise server.ServerError(f"Cannot reach LM Studio at {cfg['base_url']}")
 
 
 def _chat(cfg: Config, model: str, messages: list, tool_specs: "list | None",

@@ -215,3 +215,50 @@ def _write_snapshot(
     _prune_old_refs(root)
     return SnapshotResult(ref=ref_name, skipped=skipped, tree=new_tree)
 
+
+def restore_snapshot(workspace: Path, ref: str) -> "tuple[bool, str]":
+    """Restore workspace files to a snapshot ref (``HEAD`` or ``refs/lmloop/*``).
+
+    Does not move ``HEAD``, leaves ``.lmloop/`` untouched, and removes files
+    created after the snapshot.
+    """
+    ref = (ref or "").strip()
+    if ref != "HEAD" and not ref.startswith(REF_PREFIX):
+        return False, f"refusing to restore non-snapshot ref {ref!r}"
+    root = git_root(workspace)
+    if root is None:
+        return False, "not a git repository"
+    try:
+        _git(root, "rev-parse", "--verify", "--quiet", ref, check=True)
+        snap_files = {
+            p for p in _git(
+                root, "ls-tree", "-r", "--name-only", "-z", ref, check=True,
+            ).stdout.split("\0")
+            if p
+        }
+        tracked_now = {
+            p for p in _git(root, "ls-files", "-z", check=True).stdout.split("\0")
+            if p
+        }
+        untracked_now = {
+            p for p in _git(
+                root, "ls-files", "-o", "--exclude-standard", "-z", check=True,
+            ).stdout.split("\0")
+            if p
+        }
+        if snap_files:
+            _git(root, "checkout", ref, "--", ".", check=True)
+        for rel in (tracked_now | untracked_now) - snap_files:
+            if rel == ".lmloop" or rel.startswith(".lmloop/"):
+                continue
+            target = root / rel
+            try:
+                if target.is_file() or target.is_symlink():
+                    target.unlink()
+            except OSError:
+                pass
+        _git(root, "reset", "--mixed", "HEAD", check=True)
+    except RuntimeError as exc:
+        return False, str(exc)
+    return True, f"restored {ref}"
+

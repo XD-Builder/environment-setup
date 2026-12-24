@@ -137,11 +137,12 @@ def _require_model(cfg: Config, console: Console) -> "str | None":
     return server.require_model(cfg, echo=console.info, on_error=console.error)
 
 
-def _cli_display(cfg: Config, console: Console, model: str):
+def _cli_display(cfg: Config, console: Console, model: str,
+                 workspace_root: "Path | None" = None):
     return console.act_display(
         context_limit=server.get_context_limit(model, cfg),
         context_reserve=cfg_int(cfg, "context_reserve"),
-        workspace_root=Path.cwd().resolve(),
+        workspace_root=(workspace_root or Path.cwd()).resolve(),
     )
 
 
@@ -391,6 +392,13 @@ def cmd_until_analyze(cfg: Config, words: list, console: Console) -> int:
     return 0
 
 
+def _until_worktree_name(run_path: Path, goal: str) -> str:
+    slug = "".join(c if c.isalnum() else "-" for c in (goal or "").lower())
+    slug = "-".join(part for part in slug.split("-") if part)[:28] or "goal"
+    stamp = "".join(c for c in run_path.stem if c.isalnum())[-8:] or "run"
+    return f"until-{slug}-{stamp}"
+
+
 def cmd_until_cli(cfg: Config, words: list, console: Console) -> int:
     if words and words[0] == "analyze":
         return cmd_until_analyze(cfg, words[1:], console)
@@ -399,7 +407,8 @@ def cmd_until_cli(cfg: Config, words: list, console: Console) -> int:
         if run is None:
             console.error(
                 "usage: lmloop until [--check <cmd>] [--keep <cmd>] "
-                "[--control off|budget|meta] <goal>"
+                "[--control off|budget|meta] [--worktree] "
+                "[--deliver branch|pr|draft-pr|merge] <goal>"
             )
             console.info("  no open until-run to resume")
             return 1
@@ -417,14 +426,43 @@ def cmd_until_cli(cfg: Config, words: list, console: Console) -> int:
         parsed.goal, checks=parsed.checks, keeps=parsed.keeps,
         until_control=control,
     )
+    repo = Path.cwd().resolve()
+    workspace_root = repo
+    deliver_branch = ""
+    if parsed.worktree or parsed.deliver:
+        from ..company.worktree import WorktreeError, feature_worktree
+        wt_name = _until_worktree_name(run.path, parsed.goal)
+        try:
+            workspace_root = feature_worktree(repo, wt_name, auto_exclude=True)
+        except WorktreeError as exc:
+            console.error(str(exc))
+            return 1
+        deliver_branch = f"lmloop/{wt_name}"
+        console.hint(f"[worktree · {workspace_root} ({deliver_branch})]")
     console.hint(f"[until · {parsed.goal}]")
     if hint:
         console.hint(hint)
-    return _cli_run_until(cfg, console, run, model=model)
+    return _cli_run_until(
+        cfg, console, run, model=model,
+        workspace_root=workspace_root,
+        deliver=parsed.deliver,
+        deliver_repo=repo if deliver_branch else None,
+        deliver_branch=deliver_branch,
+    )
 
 
-def _cli_run_until(cfg: Config, console: Console, run: loop_mod.UntilRun,
-                   model: "str | None" = None) -> int:
+def _cli_run_until(
+    cfg: Config, console: Console, run: loop_mod.UntilRun,
+    model: "str | None" = None,
+    *,
+    workspace_root: "Path | None" = None,
+    deliver: str = "",
+    deliver_repo: "Path | None" = None,
+    deliver_branch: str = "",
+) -> int:
+    from ..core import status as status_mod
+    from ..run.run_log import exit_code_for_outcome
+
     if model is None:
         model = _require_model(cfg, console)
         if model is None:
@@ -433,17 +471,40 @@ def _cli_run_until(cfg: Config, console: Console, run: loop_mod.UntilRun,
     loop_mod.run_until(
         cfg, model, run=run,
         confirm_gate=confirm_gate,
-        **_cli_display(cfg, console, model).for_isolated(),
+        **_cli_display(cfg, console, model, workspace_root=workspace_root).for_isolated(),
         ask_gate=ask_until_gate,
         mine=make_session_miner(cfg, model, console, confirm_gate)
         if cfg_bool(cfg, "until_mine") else None,
     )
     loaded = loop_mod.UntilRun.load(run.path)
-    if sys.stdin.isatty():
+    outcome = loaded.outcome()
+    if outcome == "pass" and deliver_repo is not None and workspace_root is not None:
+        from ..company.worktree import commit_all, detect_base, land_branch
+        title = f"lmloop: {(loaded.goal or 'until goal').strip()[:72]}"
+        ok, commit_detail = commit_all(workspace_root, title)
+        if not ok:
+            console.error(f"commit failed: {commit_detail}")
+            return 1
+        if deliver:
+            base = detect_base(deliver_repo)
+            ok, detail = land_branch(
+                deliver_repo, deliver,
+                base=base, branch=deliver_branch,
+                worktree_path=workspace_root,
+                title=title,
+                body=loaded.last_maker_handoff() or title,
+            )
+            if not ok:
+                console.error(detail)
+                return 1
+            console.info(status_mod.msg_until_delivered(deliver, detail))
+        else:
+            console.hint(f"[worktree ready · {deliver_branch} at {workspace_root}]")
+    if sys.stdin.isatty() and not deliver:
         return run_repl(cfg, console=console, until_run=loaded)
     if loaded.is_paused():
         console.hint("paused — run `lmloop until` with no goal to resume")
-    return 0
+    return exit_code_for_outcome(outcome)
 
 
 def cmd_flow_cli(cfg: Config, words: list, console: Console) -> int:
@@ -596,7 +657,8 @@ def _cli_run_graph(cfg: Config, console: Console, run: graph_mod.GraphRun,
         return run_repl(cfg, console=console, graph_run=loaded)
     if loaded.is_paused():
         console.hint("paused — run `lmloop graph` with no name to resume")
-    return 0
+    from ..run.run_log import exit_code_for_outcome
+    return exit_code_for_outcome(loaded.outcome())
 
 
 def cmd_retro_cli(cfg: Config, words: list, console: Console) -> int:

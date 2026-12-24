@@ -131,6 +131,7 @@ class ConfigSchema:
     mcp_enabled: bool = True  # offer configured MCP servers to the model
     mcp_tool_mode: Literal["lazy", "eager"] = "lazy"  # eager adds mcp__server__tool rows
     agent_read_budget: int = 8  # consecutive read-only rounds before nudging to act; 0 = off
+    chat_retries: int = 2  # retries on transient HTTP 408/429/5xx or socket drop; 0 = off
 
 
 DEFAULTS: dict[str, object] = asdict(ConfigSchema())
@@ -177,7 +178,7 @@ def coerce_config_value(key: str, value):
             except ValueError:
                 return None
         return None
-    if key in ("run_token_budget", "agent_read_budget"):
+    if key in ("run_token_budget", "agent_read_budget", "chat_retries"):
         if isinstance(value, bool):
             return None
         if isinstance(value, int):

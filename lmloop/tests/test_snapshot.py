@@ -115,6 +115,44 @@ class SnapshotTests(unittest.TestCase):
             )
             self.assertNotEqual(show_big.returncode, 0)
 
+    def test_restore_snapshot_reverts_tracked_keeps_preexisting_untracked_and_drops_new(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            _init_repo(root)
+            (root / "keep_untracked.txt").write_text("before\n")
+            (root / ".lmloop").mkdir()
+            (root / ".lmloop" / "state.txt").write_text("untouched\n")
+            snap = snapshot.take_snapshot({}, root, run_label="rb", step=1)
+            self.assertTrue(snap.ref.startswith(snapshot.REF_PREFIX))
+            # Simulate a bad maker edit: corrupt tracked file, edit untracked, add junk.
+            (root / "README.md").write_text("broken\n")
+            (root / "keep_untracked.txt").write_text("corrupted\n")
+            (root / "junk.py").write_text("bad = 1\n")
+            head_before = subprocess.run(
+                ["git", "-C", str(root), "rev-parse", "HEAD"],
+                capture_output=True, text=True, check=True,
+            ).stdout.strip()
+
+            ok, _detail = snapshot.restore_snapshot(root, snap.ref)
+            self.assertTrue(ok)
+            self.assertEqual((root / "README.md").read_text(), "base\n")
+            self.assertEqual((root / "keep_untracked.txt").read_text(), "before\n")
+            self.assertFalse((root / "junk.py").exists())
+            self.assertEqual((root / ".lmloop" / "state.txt").read_text(), "untouched\n")
+            head_after = subprocess.run(
+                ["git", "-C", str(root), "rev-parse", "HEAD"],
+                capture_output=True, text=True, check=True,
+            ).stdout.strip()
+            self.assertEqual(head_before, head_after)
+
+    def test_restore_snapshot_refuses_arbitrary_ref(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            _init_repo(root)
+            ok, detail = snapshot.restore_snapshot(root, "refs/heads/master")
+            self.assertFalse(ok)
+            self.assertIn("refusing", detail)
+
 
 if __name__ == "__main__":
     unittest.main()

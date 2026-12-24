@@ -13,6 +13,8 @@ from ..core import status as status_mod
 from ..verify.checks import (
     PlannedCheck,
     CheckPlan,
+    ROLE_KEEP,
+    TIER_AUTHORITATIVE,
     apply_baseline,
     confirm_plan,
     flags_plan,
@@ -699,6 +701,9 @@ def _maker_prompt(
 ) -> str:
     approved = approved_note(run.approved_commands())
     prior = run.last_handoff() or seed_handoff or "(none)"
+    last_ev = run.last_work()
+    if last_ev and last_ev.get("role") == "check" and last_ev.get("handoff"):
+        prior = f"{prior}\n\nLast check output:\n{last_ev['handoff']}"
     mode = normalize_until_control(control_mode)
     if mode == "off":
         return MAKER_PROMPT.format(
@@ -1088,6 +1093,23 @@ def _record_until_budget_usage(run: UntilRun, cfg: Config) -> None:
     )
 
 
+def _regressed_keep(planned: list, results: list) -> str:
+    """First authoritative keep check that failed this cycle, or empty string."""
+    by_cmd = {row.get("cmd"): row.get("status") for row in results}
+    for item in planned:
+        if item.role == ROLE_KEEP and item.tier == TIER_AUTHORITATIVE:
+            if by_cmd.get(item.cmd) == "fail":
+                return item.cmd
+    return ""
+
+
+def _last_maker_snapshot(events: list) -> str:
+    for ev in reversed(events):
+        if ev.get("role") == "maker":
+            return str(ev.get("snapshot_ref") or "")
+    return ""
+
+
 def _pause_interrupted(run: UntilRun, echo_status) -> UntilRun:
     if not run.is_paused() and not run.is_done():
         run.append(PAUSE_ROLE, "paused")
@@ -1323,8 +1345,28 @@ def _run_until_body(
                         "",
                     )
                     echo_status(status_mod.msg_until_check_blocked(blocked))
+                rolled_back = ""
+                if status == "fail":
+                    regressed = _regressed_keep(planned, results)
+                    maker_ref = _last_maker_snapshot(run.events) if regressed else ""
+                    if regressed and maker_ref:
+                        ok, _detail = loop_facade.snapshot.restore_snapshot(
+                            root, maker_ref,
+                        )
+                        if ok:
+                            rolled_back = maker_ref
+                            echo_status(status_mod.msg_until_rollback(
+                                regressed, maker_ref,
+                            ))
+                            note = (
+                                f"[Rolled back workspace to {maker_ref} because keep "
+                                f"invariant regressed: {regressed}. Try a different "
+                                "approach without breaking that invariant.]"
+                            )
+                            check_output = f"{check_output}\n{note}".strip()
                 run.append(
                     "check", status, handoff=check_output, results=results,
+                    rolled_back=rolled_back or None,
                     **_row_fields(cfg, root, tree_now=True),
                 )
                 _register_until_artifact(

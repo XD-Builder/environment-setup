@@ -37,7 +37,7 @@ from support import parametrize
 # Keys documented in README.md config table (keep in sync with the table).
 README_CONFIG_KEYS = frozenset({
     "base_url", "api_key", "model", "max_rounds", "eval_max_rounds", "max_continue_nudges",
-    "agent_read_budget",
+    "agent_read_budget", "chat_retries",
     "temperature", "timeout_s", "stream", "context_learnings", "context_decisions",
     "confirm_shell", "confirm_destructive", "confirm_shell_syntax", "autonomous_gates",
     "autonomous_snapshot",

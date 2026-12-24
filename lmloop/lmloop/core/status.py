@@ -74,6 +74,14 @@ def msg_until_summary(
     return status(f"until summary: {detail}")
 
 
+def msg_until_rollback(cmd: str, ref: str) -> str:
+    return status(f"keep check regressed ({cmd}) — rolled back to {ref}")
+
+
+def msg_until_delivered(mode: str, detail: str) -> str:
+    return status(f"until delivered ({mode}): {detail}")
+
+
 def msg_task_start(label: str, read_only: bool) -> str:
     return status(f"task · {label} · {'read-only' if read_only else 'can edit'}")
 

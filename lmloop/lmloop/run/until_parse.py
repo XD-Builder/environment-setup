@@ -7,8 +7,11 @@ from dataclasses import dataclass
 
 from .run_artifacts import normalize_until_control
 
+DELIVER_MODES = frozenset({"branch", "pr", "draft-pr", "merge"})
+
 _UNTIL_USAGE = (
-    "usage: until [--check <cmd>] [--keep <cmd>] [--control off|budget|meta] <goal>"
+    "usage: until [--check <cmd>] [--keep <cmd>] [--control off|budget|meta] "
+    "[--worktree] [--deliver branch|pr|draft-pr|merge] <goal>"
 )
 
 
@@ -20,6 +23,8 @@ class UntilArgs:
     checks: tuple = ()
     keeps: tuple = ()
     control: "str | None" = None
+    worktree: bool = False
+    deliver: str = ""
     err: "str | None" = None
 
     @property
@@ -56,14 +61,50 @@ def split_check_flags(words: list) -> "tuple[tuple, tuple, str | None, list, str
     return tuple(checks), tuple(keeps), control, rest, None
 
 
+def _split_delivery_flags(words: list) -> "tuple[bool, str, list, str | None]":
+    """Pull ``--worktree`` / ``--deliver <mode>`` off ``words``. Fail closed."""
+    worktree = False
+    deliver = ""
+    rest: list[str] = []
+    i = 0
+    while i < len(words):
+        word = words[i]
+        if word == "--worktree":
+            worktree = True
+            i += 1
+            continue
+        if word == "--deliver":
+            if i + 1 >= len(words):
+                return False, "", [], _UNTIL_USAGE
+            mode = str(words[i + 1]).strip().lower()
+            if mode not in DELIVER_MODES:
+                return False, "", [], _UNTIL_USAGE
+            deliver = mode
+            worktree = True
+            i += 2
+            continue
+        rest.append(word)
+        i += 1
+    return worktree, deliver, rest, None
+
+
 def parse_until_args(words: list) -> UntilArgs:
-    checks, keeps, control, rest, err = split_check_flags(words)
+    worktree, deliver, filtered, err = _split_delivery_flags(words)
+    if err:
+        return UntilArgs(err=err)
+    checks, keeps, control, rest, err = split_check_flags(filtered)
     if err:
         return UntilArgs(err=err)
     goal = " ".join(rest).strip()
     if not goal:
-        return UntilArgs(checks=checks, keeps=keeps, control=control, err=_UNTIL_USAGE)
-    return UntilArgs(goal=goal, checks=checks, keeps=keeps, control=control)
+        return UntilArgs(
+            checks=checks, keeps=keeps, control=control,
+            worktree=worktree, deliver=deliver, err=_UNTIL_USAGE,
+        )
+    return UntilArgs(
+        goal=goal, checks=checks, keeps=keeps, control=control,
+        worktree=worktree, deliver=deliver,
+    )
 
 
 def parse_until_arg_line(arg: str) -> UntilArgs:
