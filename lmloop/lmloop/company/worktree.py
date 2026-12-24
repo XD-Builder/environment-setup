@@ -97,15 +97,75 @@ def worktrees_ignored(repo: Path) -> bool:
     return False
 
 
-def feature_worktree(repo: Path, name: str) -> Path:
+def ensure_worktrees_excluded(repo: Path) -> bool:
+    """Ensure ``.lmloop/worktrees/`` is ignored via ``.git/info/exclude`` (never dirties ``.gitignore``)."""
+    if worktrees_ignored(repo):
+        return True
+    proc = git(repo, "rev-parse", "--git-path", "info/exclude", check=False)
+    raw = (proc.stdout or "").strip()
+    if proc.returncode != 0 or not raw:
+        return False
+    exclude = Path(raw)
+    if not exclude.is_absolute():
+        exclude = (repo / exclude).resolve()
+    try:
+        exclude.parent.mkdir(parents=True, exist_ok=True)
+        existing = exclude.read_text(encoding="utf-8") if exclude.is_file() else ""
+        lines = {ln.strip() for ln in existing.splitlines()}
+        if ".lmloop/worktrees" not in lines:
+            sep = "" if (not existing or existing.endswith("\n")) else "\n"
+            exclude.write_text(existing + sep + ".lmloop/worktrees\n", encoding="utf-8")
+    except OSError:
+        return False
+    return worktrees_ignored(repo)
+
+
+def feature_worktree(
+    repo: Path, name: str, *, auto_exclude: bool = False,
+) -> Path:
     """Create ``.lmloop/worktrees/<name>`` on ``lmloop/<name>`` from HEAD.
 
-    Refuses when that directory is not gitignored, so the tree cannot be
-    committed by accident.
+    Refuses when that directory is not gitignored unless ``auto_exclude=True``
+    (which adds ``.lmloop/worktrees/`` to repo-local ``.git/info/exclude``).
     """
+    if auto_exclude:
+        ensure_worktrees_excluded(repo)
     if not worktrees_ignored(repo):
         raise WorktreeError(".lmloop/worktrees is not gitignored")
     return ensure_worktree(repo, name, head_sha(repo))
+
+
+def commit_all(repo: Path, message: str) -> "tuple[bool, str]":
+    """Stage all working-tree changes in ``repo`` and commit. No-op if clean."""
+    status = git(repo, "status", "--porcelain", check=False)
+    if status.returncode != 0:
+        detail = (status.stderr or status.stdout or "git status failed").strip()
+        return False, detail
+    if not (status.stdout or "").strip():
+        return True, "nothing to commit"
+    add = git(repo, "add", "-A", check=False)
+    if add.returncode != 0:
+        detail = (add.stderr or add.stdout or "git add failed").strip()
+        return False, detail
+    commit = git(repo, "commit", "-m", message, check=False)
+    if commit.returncode != 0:
+        detail = (commit.stderr or commit.stdout or "git commit failed").strip()
+        return False, detail
+    try:
+        return True, head_sha(repo)[:12]
+    except WorktreeError:
+        return True, "committed"
+
+
+def commits_ahead(repo: Path, base: str, branch: str) -> int:
+    """Commits on ``branch`` not reachable from ``base``."""
+    proc = git(repo, "rev-list", "--count", f"{base}..{branch}", check=False)
+    if proc.returncode != 0:
+        return 0
+    try:
+        return int((proc.stdout or "").strip() or "0")
+    except ValueError:
+        return 0
 
 
 def owned_worktree(repo: Path, path: Path) -> bool:
@@ -161,9 +221,12 @@ def detect_base(repo: Path) -> str:
 def land_branch(
     repo: Path, choice: str, *, base: str, branch: str,
     worktree_path: "Path | None" = None,
+    draft: bool = False,
+    title: str = "",
+    body: str = "",
 ) -> "tuple[bool, str]":
-    """Merge, push a PR, or keep. Does not discard."""
-    if choice == "keep":
+    """Merge, push a PR (or draft PR), or keep. Does not discard."""
+    if choice == "keep" or choice == "branch":
         where = f" Worktree preserved at {worktree_path}." if worktree_path else ""
         return True, f"Keeping branch {branch}.{where}"
     if choice == "merge":
@@ -180,7 +243,11 @@ def land_branch(
             return False, f"merged, worktree removal refused: {detail}"
         git(repo, "branch", "-d", branch, check=False)
         return True, f"merged {branch} into {base} and removed the worktree"
-    if choice == "pr":
+    if choice in ("pr", "draft-pr"):
+        if branch == base:
+            return False, f"refusing to open PR from base branch {base}"
+        if commits_ahead(repo, base, branch) == 0:
+            return False, f"no commits on {branch} ahead of {base}"
         proc = git(repo, "push", "-u", "origin", branch, check=False)
         if proc.returncode != 0:
             detail = (proc.stderr or proc.stdout or "push failed").strip()
@@ -190,9 +257,15 @@ def land_branch(
                 f"Pushed {branch}. gh is not installed. "
                 f"Open a pull request against {base}."
             )
+        cmd = ["gh", "pr", "create", "--base", base, "--head", branch]
+        if draft or choice == "draft-pr":
+            cmd.append("--draft")
+        if title:
+            cmd.extend(["--title", title, "--body", body or title])
+        else:
+            cmd.append("--fill")
         created = subprocess.run(
-            ["gh", "pr", "create", "--base", base, "--head", branch, "--fill"],
-            cwd=str(repo), capture_output=True, text=True, check=False,
+            cmd, cwd=str(repo), capture_output=True, text=True, check=False,
         )
         if created.returncode != 0:
             detail = (created.stderr or created.stdout or "gh pr create failed").strip()
@@ -216,6 +289,7 @@ def plan_workspace_git(repo: Path) -> dict:
         "land": land_branch,
         "discard": discard_work,
         "main_checkout": lambda: main_checkout(repo),
+        "commit": commit_all,
     }
 
 

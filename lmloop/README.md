@@ -54,9 +54,10 @@ lmloop "why does setup.sh fail on linux?"   # one-shot task
 lmloop until make the tests pass          # derive a check plan from the project
 lmloop until --check 'pytest -q' make tests pass
 lmloop until --keep 'npm run lint' tidy the parser
+lmloop until --worktree --deliver draft-pr --check 'pytest -q' fix issue 42
 lmloop until --control budget --check 'pytest -q' fix the failing test
 lmloop until                            # resume latest open until-run
-lmloop plan run docs/plans/2026-11-06-widget.md
+lmloop plan run docs/plans/2026-11-06-widget.md --retries 2
 lmloop plan status
 lmloop plan finish --choice merge       # or pr, keep; discard only on the word discard
 lmloop graph company
@@ -444,6 +445,7 @@ zsh completion for `config set` is generated from these keys.
 | `eval_max_rounds` | `8` | Gather rounds for until/graph **eval** `act()` (maker still uses `max_rounds`) |
 | `max_continue_nudges` | `2` | Auto-resume when the model narrates a next step without tools |
 | `agent_read_budget` | `8` | Consecutive read-only gather rounds before a one-time nudge to act (`0` = off; resets on any edit or shell call; ignored in `/readonly`) |
+| `chat_retries` | `2` | Retries with exponential backoff on transient HTTP 408/429/5xx or socket/pre-token stream drops (`0` = off) |
 | `temperature` | `0.7` | Chat sampling temperature |
 | `timeout_s` | `600` | HTTP timeout for chat completions (seconds) |
 | `stream` | `true` | SSE tokens as they arrive; `false` waits for the full reply |

@@ -329,6 +329,7 @@ class PlanRequest:
     worktree: str = ""
     allow_red_baseline: bool = False
     worktree_path: str = ""
+    retries: int = 0
     error: str = ""
 
 
@@ -343,6 +344,7 @@ def parse_plan_words(words: list[str]) -> PlanRequest:
     worktree = ""
     allow_red = False
     worktree_path = ""
+    retries = 0
     index = 1
     rest = words
     while index < len(rest):
@@ -353,6 +355,16 @@ def parse_plan_words(words: list[str]) -> PlanRequest:
             worktree = "no"
         elif word == "--allow-red-baseline":
             allow_red = True
+        elif word == "--retries":
+            if index + 1 >= len(rest):
+                return PlanRequest(action=action, error=PLAN_USAGE)
+            try:
+                retries = int(rest[index + 1])
+            except ValueError:
+                return PlanRequest(action=action, error=PLAN_USAGE)
+            if retries < 0 or retries > 10:
+                return PlanRequest(action=action, error=PLAN_USAGE)
+            index += 1
         elif word in ("--choice", "--discard", "--worktree-path"):
             if index + 1 >= len(rest):
                 return PlanRequest(action=action, error=PLAN_USAGE)
@@ -378,7 +390,7 @@ def parse_plan_words(words: list[str]) -> PlanRequest:
     return PlanRequest(
         action=action, path=path, choice=choice, discard=discard,
         worktree=worktree, allow_red_baseline=allow_red,
-        worktree_path=worktree_path,
+        worktree_path=worktree_path, retries=retries,
     )
 
 

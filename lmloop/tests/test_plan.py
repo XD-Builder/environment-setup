@@ -506,5 +506,86 @@ class TrajectoryGateTests(unittest.TestCase):
         self.assertEqual(covered, [])
 
 
+class PlanRetryAndCommitTests(unittest.TestCase):
+    def test_run_plan_retries_failed_task_and_commits_on_pass(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plan = root / "2026-11-06-widget.md"
+            plan.write_text(FIXTURE, encoding="utf-8")
+            attempts = []
+            commits = []
+
+            def act(prompt: str) -> list:
+                attempts.append(prompt)
+                if "Parser" in prompt:
+                    # First attempt fails gate (only green, no red); second passes.
+                    if sum(1 for p in attempts if "Parser" in p) == 1:
+                        return _messages((CMD, 0))
+                    return _messages((CMD, 1), (CMD, 0))
+                return _messages((CMD, 0))
+
+            def fake_commit(ws, msg):
+                commits.append((ws, msg))
+                return True, "abc1234"
+
+            with patch("lmloop.run.plan_runner.STATE_ROOT", root / "state"), \
+                 patch("lmloop.run.plan_runner.project_slug", return_value="proj"):
+                res = run_plan(
+                    {}, "m", plan, workspace=root, act=act,
+                    review_act=lambda _p: [{"role": "assistant", "content": "Verdict: SHIP"}],
+                    snapshot=False, max_attempts=3, commit=fake_commit,
+                )
+            self.assertEqual(res.status, "done")
+            self.assertEqual(len(attempts), 3)
+            self.assertIn("Previous attempt (1/3) failed", attempts[1])
+            self.assertEqual(len(commits), 2)
+            self.assertIn("Parser", commits[0][1])
+            self.assertIn("Wire the command", commits[1][1])
+
+    def test_parse_plan_retries_flag(self):
+        req = parse_plan_words(["run", "docs/plans/a.md", "--retries", "3"])
+        self.assertEqual(req.error, "")
+        self.assertEqual(req.retries, 3)
+        bad = parse_plan_words(["run", "docs/plans/a.md", "--retries", "-1"])
+        self.assertTrue(bad.error)
+
+    def test_auto_exclude_commit_all_and_pr_guards(self):
+        from lmloop.company.worktree import commit_all, ensure_worktrees_excluded
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            for cmd in (
+                ["git", "-C", str(repo), "init", "-b", "main"],
+                ["git", "-C", str(repo), "config", "user.email", "t@example.com"],
+                ["git", "-C", str(repo), "config", "user.name", "t"],
+            ):
+                subprocess.run(cmd, check=True, capture_output=True)
+            (repo / "base.txt").write_text("v1\n")
+            subprocess.run(["git", "-C", str(repo), "add", "base.txt"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
+
+            self.assertFalse(worktrees_ignored(repo))
+            self.assertTrue(ensure_worktrees_excluded(repo))
+            self.assertTrue(worktrees_ignored(repo))
+            self.assertFalse((repo / ".gitignore").exists())
+
+            wt = feature_worktree(repo, "auto-test", auto_exclude=True)
+            # Refuses PR with 0 commits ahead.
+            ok_empty, msg_empty = land_branch(
+                repo, "draft-pr", base="main", branch="lmloop/auto-test", worktree_path=wt,
+            )
+            self.assertFalse(ok_empty)
+            self.assertIn("no commits", msg_empty)
+            # Refuses PR directly from base branch.
+            ok_base, msg_base = land_branch(repo, "pr", base="main", branch="main")
+            self.assertFalse(ok_base)
+            self.assertIn("base branch", msg_base)
+            # Commit inside worktree succeeds cleanly.
+            (wt / "feat.txt").write_text("new\n")
+            ok_c, sha = commit_all(wt, "lmloop: add feat")
+            self.assertTrue(ok_c)
+            self.assertEqual(len(sha), 12)
+
+
 if __name__ == "__main__":
     unittest.main()

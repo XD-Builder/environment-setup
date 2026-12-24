@@ -103,6 +103,7 @@ class PlanHost:
     act: Callable | None = None
     review_act: Callable | None = None
     main_checkout: Callable | None = None
+    commit: Callable | None = None
 
 
 def plan_id_for(path: Path) -> str:
@@ -693,9 +694,12 @@ def _default_check(command: str, workspace: Path) -> str:
 
 def _fresh_act(cfg: Config, model: str, workspace: Path):
     def act(prompt: str) -> list:
+        from ..capabilities.tools import GatePolicy
         from .until_runner import isolated_act
+        gate = GatePolicy.from_config(cfg)
         result = isolated_act(
-            cfg, model, prompt, workspace_root=workspace, log_label="plan",
+            cfg, model, prompt, confirm_gate=gate,
+            workspace_root=workspace, log_label="plan",
         )
         if not result:
             return []
@@ -735,6 +739,8 @@ def run_plan(
     run_command=None,
     snapshot=None,
     echo=None,
+    max_attempts: int = 1,
+    commit=None,
 ) -> PlanResult:
     """Execute every open task, then one fresh review and at most one fix wave.
 
@@ -754,6 +760,7 @@ def run_plan(
     task_act = act or _fresh_act(cfg, model, workspace)
     reviewer = review_act or task_act
     check = run_command or (lambda command: _default_check(command, workspace))
+    attempts = max(1, int(max_attempts))
     if snapshot is False:
         snap = None
     elif snapshot is None:
@@ -767,19 +774,34 @@ def run_plan(
             continue
         if snap is not None:
             snap(cfg, workspace, run_label=f"plan-{doc.plan_id}", step=task.index)
-        messages = task_act(task_prompt(doc, task)) or []
-        spans = shell_evidence(messages)
-        text = last_assistant_text(messages)
-        rulings = parse_rulings(text)
-        reason = gate_reason(task, spans, rulings)
-        if reason == NEED_DERIVED:
-            command = _derived_command(doc.goal, workspace)
-            if not command:
-                reason = "no verification command in the plan or the project"
-            else:
-                span = _span_from_output(command, check(command))
-                spans = list(spans) + [span]
-                reason = "" if span.exit_code == 0 else f"derived check failed: {command}"
+        spans: list = []
+        rulings: list = []
+        reason = ""
+        base_prompt = task_prompt(doc, task)
+        for attempt in range(1, attempts + 1):
+            prompt = base_prompt
+            if attempt > 1:
+                prompt = (
+                    base_prompt
+                    + f"\n\nPrevious attempt ({attempt - 1}/{attempts}) failed the "
+                    f"task gate: {reason}\nFix the issue and run the required "
+                    "verification command(s)."
+                )
+            messages = task_act(prompt) or []
+            spans = shell_evidence(messages)
+            text = last_assistant_text(messages)
+            rulings = parse_rulings(text)
+            reason = gate_reason(task, spans, rulings)
+            if reason == NEED_DERIVED:
+                command = _derived_command(doc.goal, workspace)
+                if not command:
+                    reason = "no verification command in the plan or the project"
+                else:
+                    span = _span_from_output(command, check(command))
+                    spans = list(spans) + [span]
+                    reason = "" if span.exit_code == 0 else f"derived check failed: {command}"
+            if not reason:
+                break
         if reason:
             _record_task(
                 state, task, status="blocked", spans=spans, rulings=rulings, block=reason,
@@ -791,6 +813,10 @@ def run_plan(
             state, task, status="complete", spans=spans, rulings=rulings, block="",
         )
         save_ledger(ledger_file, state)
+        if commit is not None:
+            ok, detail = commit(workspace, f"lmloop({doc.plan_id}): {task.title}")
+            if not ok:
+                say(f"auto-commit skipped: {detail}")
         say(f"task {task.index} complete")
 
     if state.get("review") == "clean":
@@ -817,6 +843,10 @@ def run_plan(
                 minors=tuple(minors),
             )
         state["fix_evidence"] = [span.as_dict() for span in fix_spans]
+        if commit is not None:
+            ok, detail = commit(workspace, f"lmloop({doc.plan_id}): address review findings")
+            if not ok:
+                say(f"auto-commit skipped: {detail}")
     state["review"] = "clean"
     save_ledger(ledger_file, state)
     summary = _final_summary(doc, minors, "done")
@@ -872,11 +902,14 @@ def serve_plan(request, host: PlanHost) -> int:
         host.echo(f"worktree {workspace}")
         if not _baseline_allows(request, host, workspace):
             return 1
+    in_worktree = host.linked or (choice == "yes")
     result = run_plan(
         host.cfg, host.model, Path(request.path),
         workspace=workspace, slug=slug,
         act=host.act, review_act=host.review_act,
         echo=host.echo,
+        max_attempts=1 + max(0, int(getattr(request, "retries", 0) or 0)),
+        commit=host.commit if in_worktree else None,
     )
     host.echo(result.summary)
     return 0 if result.status == "done" else 1

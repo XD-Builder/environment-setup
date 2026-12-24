@@ -2565,5 +2565,84 @@ class ReadBudgetAndCompactionTests(unittest.TestCase):
             self.assertEqual(messages[-1]["content"], "verified good")
 
 
+class ChatRetryTests(unittest.TestCase):
+    def test_chat_once_retries_transient_503_and_oserror(self):
+        cfg = {
+            "base_url": "http://127.0.0.1:1234/v1",
+            "temperature": 0.7, "timeout_s": 5, "stream": False, "chat_retries": 2,
+        }
+        err_503 = urllib.error.HTTPError(
+            url="http://x/v1/chat/completions", code=503, msg="unavailable",
+            hdrs=None, fp=io.BytesIO(b"busy"),
+        )
+        ok = FakeResp(json.dumps({
+            "choices": [{"message": {"role": "assistant", "content": "recovered"}}],
+            "usage": {"total_tokens": 10},
+        }).encode())
+        with mock.patch("urllib.request.urlopen", side_effect=[err_503, OSError("reset"), ok]) as uo, \
+             mock.patch("lmloop.model.chat._retry_sleep") as sleep:
+            msg, usage = agent._chat(cfg, "m", [{"role": "user", "content": "hi"}], None)
+        self.assertEqual(msg["content"], "recovered")
+        self.assertEqual(usage["total_tokens"], 10)
+        self.assertEqual(uo.call_count, 3)
+        self.assertEqual(sleep.call_count, 2)
+
+    def test_chat_once_does_not_retry_400_context_overflow(self):
+        cfg = {
+            "base_url": "http://127.0.0.1:1234/v1",
+            "temperature": 0.7, "timeout_s": 5, "stream": False, "chat_retries": 2,
+        }
+        err_400 = urllib.error.HTTPError(
+            url="http://x/v1/chat/completions", code=400, msg="bad",
+            hdrs=None, fp=io.BytesIO(b"context length exceeded"),
+        )
+        with mock.patch("urllib.request.urlopen", side_effect=[err_400]) as uo, \
+             mock.patch("lmloop.model.chat._retry_sleep") as sleep:
+            with self.assertRaises(ServerError) as ctx:
+                agent._chat(cfg, "m", [{"role": "user", "content": "hi"}], None)
+        self.assertIn("context window overflow", str(ctx.exception))
+        self.assertEqual(uo.call_count, 1)
+        sleep.assert_not_called()
+
+    def test_chat_stream_retries_before_first_token_only(self):
+        cfg = {
+            "base_url": "http://127.0.0.1:1234/v1",
+            "temperature": 0.7, "timeout_s": 5, "stream": True, "chat_retries": 2,
+        }
+        ok = FakeResp(_sse({"choices": [{"delta": {"content": "ok"}}]}, None))
+        with mock.patch("urllib.request.urlopen", side_effect=[FakeResp(b""), ok]) as uo, \
+             mock.patch("lmloop.model.chat._retry_sleep") as sleep:
+            msg, _usage = agent._chat_stream(cfg, "m", [], None)
+        self.assertEqual(msg["content"], "ok")
+        self.assertEqual(uo.call_count, 2)
+        self.assertEqual(sleep.call_count, 1)
+
+        # Mid-stream drop after emitting tokens must not retry and duplicate output.
+        class _DropMidStream:
+            def __init__(self):
+                self._sent = False
+
+            def readline(self):
+                if not self._sent:
+                    self._sent = True
+                    return b'data: {"choices":[{"delta":{"content":"partial"}}]}\n'
+                raise OSError("connection reset mid-stream")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        emitted = []
+        with mock.patch("urllib.request.urlopen", side_effect=[_DropMidStream()]) as uo2, \
+             mock.patch("lmloop.model.chat._retry_sleep") as sleep2:
+            with self.assertRaises(ServerError):
+                agent._chat_stream(cfg, "m", [], None, on_delta=emitted.append)
+        self.assertEqual(emitted, ["partial"])
+        self.assertEqual(uo2.call_count, 1)
+        sleep2.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

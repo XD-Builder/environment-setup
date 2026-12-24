@@ -142,6 +142,22 @@ class UntilRun:
             return True
         return last.get("role") == "gate" and last.get("status") == "no"
 
+    def outcome(self) -> str:
+        """Terminal or current state: ``pass``, ``abstain``, ``blocked``, ``paused``, or ``open``."""
+        if self.is_paused():
+            return "paused"
+        last = self.last_work()
+        if last is None:
+            return "open"
+        role = last.get("role")
+        if role in DONE_ROLES:
+            return "pass"
+        if role == "abstain":
+            return "abstain"
+        if role == "gate" and last.get("status") == "no":
+            return "blocked"
+        return "open"
+
     def last_handoff(self) -> str:
         for ev in reversed(self.events):
             if ev.get("role") in ("maker", "eval"):
@@ -276,6 +292,19 @@ class GraphRun:
             return True
         return last.get("role") == "gate" and last.get("status") == "no"
 
+    def outcome(self) -> str:
+        """Terminal or current state: ``pass``, ``blocked``, ``paused``, or ``open``."""
+        if self.is_paused():
+            return "paused"
+        last = self.last_work()
+        if last is None:
+            return "open"
+        if last.get("role") in DONE_ROLES:
+            return "pass"
+        if last.get("role") == "gate" and last.get("status") == "no":
+            return "blocked"
+        return "open"
+
     def last_handoff(self) -> str:
         for ev in reversed(self.events):
             if ev.get("handoff"):
@@ -314,6 +343,17 @@ class GraphRun:
         if pause and pause.get("node") == node_name:
             return pause.get("until_run") or None
         return None
+
+
+def exit_code_for_outcome(outcome: str) -> int:
+    """Honest headless CLI exit code: 0 pass, 2 blocked/abstain, 3 paused, 1 other."""
+    if outcome == "pass":
+        return 0
+    if outcome in ("blocked", "abstain"):
+        return 2
+    if outcome == "paused":
+        return 3
+    return 1
 
 
 def latest_open_until_run(slug: "str | None" = None) -> "UntilRun | None":

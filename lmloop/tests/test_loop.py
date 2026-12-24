@@ -939,5 +939,97 @@ class UntilGatePolicyTests(unittest.TestCase):
         self.assertIn("Approved for this step", prompts[0])
 
 
+class UntilRollbackAndDeliveryParseTests(unittest.TestCase):
+    def test_parse_until_args_worktree_and_deliver(self):
+        from lmloop.run.until_parse import parse_until_args
+
+        p = parse_until_args(["--worktree", "--check", "pytest", "fix bug"])
+        self.assertIsNone(p.err)
+        self.assertTrue(p.worktree)
+        self.assertEqual(p.deliver, "")
+        self.assertEqual(p.checks, ("pytest",))
+        self.assertEqual(p.goal, "fix bug")
+
+        p2 = parse_until_args(["--deliver", "draft-pr", "ship", "feature"])
+        self.assertIsNone(p2.err)
+        self.assertTrue(p2.worktree)
+        self.assertEqual(p2.deliver, "draft-pr")
+        self.assertEqual(p2.goal, "ship feature")
+
+        bad = parse_until_args(["--deliver", "yolo", "fix"])
+        self.assertIsNotNone(bad.err)
+
+    def test_keep_regression_triggers_snapshot_rollback(self):
+        import subprocess
+        from lmloop.verify import snapshot as snap_mod
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d) / "repo"
+            state = Path(d) / "state"
+            root.mkdir()
+            state.mkdir()
+            for cmd in (
+                ["git", "-C", str(root), "init"],
+                ["git", "-C", str(root), "config", "user.email", "t@example.com"],
+                ["git", "-C", str(root), "config", "user.name", "t"],
+            ):
+                subprocess.run(cmd, check=True, capture_output=True)
+            (root / "app.txt").write_text("good\n")
+            subprocess.run(["git", "-C", str(root), "add", "app.txt"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(root), "commit", "-m", "init"], check=True, capture_output=True)
+
+            maker_prompts = []
+            cycle = {"n": 0}
+
+            def fake_act(cfg, model, messages, **kwargs):
+                maker_prompts.append(messages[-1]["content"])
+                cycle["n"] += 1
+                if cycle["n"] == 1:
+                    # Break keep invariant on cycle 1.
+                    (root / "app.txt").write_text("broken\n")
+                    messages.append({"role": "assistant", "content": "tried bad edit"})
+                else:
+                    # Succeed on cycle 2 after rollback restored "good\n".
+                    self.assertEqual((root / "app.txt").read_text(), "good\n")
+                    (root / "done.txt").write_text("ok\n")
+                    messages.append({"role": "assistant", "content": "fixed cleanly"})
+                return messages
+
+            statuses = []
+            with patch("lmloop.loop.project_dir", return_value=state), \
+                 patch("lmloop.memory.project_dir", return_value=state), \
+                 patch("lmloop.loop.agent.act", side_effect=fake_act), \
+                 patch("lmloop.loop.skills.system_prompt", return_value="sys"):
+                run = UntilRun.create(
+                    "create done.txt without breaking app.txt",
+                    checks=("test -f done.txt",),
+                    keeps=("grep -q good app.txt",),
+                )
+                run_until(
+                    _cfg(confirm_shell=False, until_mine=False, autonomous_snapshot="git"),
+                    "m", run=run,
+                    echo=lambda *_a, **_k: None,
+                    echo_status=statuses.append,
+                    workspace_root=root,
+                    interactive=False,
+                )
+            self.assertEqual(run.outcome(), "pass")
+            self.assertEqual(cycle["n"], 2)
+            self.assertTrue(any("rolled back" in s for s in statuses))
+            self.assertIn("Rolled back workspace", maker_prompts[1])
+            self.assertEqual((root / "app.txt").read_text(), "good\n")
+            self.assertTrue((root / "done.txt").is_file())
+            _ = snap_mod
+
+    def test_exit_code_for_outcome(self):
+        from lmloop.run.run_log import exit_code_for_outcome
+
+        self.assertEqual(exit_code_for_outcome("pass"), 0)
+        self.assertEqual(exit_code_for_outcome("blocked"), 2)
+        self.assertEqual(exit_code_for_outcome("abstain"), 2)
+        self.assertEqual(exit_code_for_outcome("paused"), 3)
+        self.assertEqual(exit_code_for_outcome("open"), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
